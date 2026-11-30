@@ -282,6 +282,11 @@ class LowResCross {
     w_.visit_layers(visit);
   }
 
+  // The weights were written through a pointer kept from a visit (a
+  // finite-difference check): the implementation takes them afresh before
+  // its next run.
+  void weights_changed() { ++w_.version; }
+
   void zero_grad() {
     w_.visit_layers([](auto& l) { l.zero_grad(); });
   }
