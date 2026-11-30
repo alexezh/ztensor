@@ -186,7 +186,8 @@ class LowResCrossGraph {
     std::vector<KV> out;
     for (const Layer& w : layers_) {
       const Node mn = zf::apple::masked_layer_norm(g_, rows, mask, w.nm.gamma, w.nm.beta);
-      out.push_back({apply(w.kc, mn), apply(w.vc, mn)});
+      const auto kv = apply_fused({&w.kc, &w.vc}, mn);
+      out.push_back({kv[0], kv[1]});
     }
     return out;
   }
@@ -206,8 +207,8 @@ class LowResCrossGraph {
       const Layer& w = layers_[l];
       // self
       Node xn = ln(w.n1, x);
-      Node ctx = zf::apple::attention(g_, apply(w.qs, xn), apply(w.ks, xn), apply(w.vs, xn), qs.sbias, qs.batch,
-                                      qs.q, qs.q, heads);
+      const auto qkv = apply_fused({&w.qs, &w.ks, &w.vs}, xn);
+      Node ctx = zf::apple::attention(g_, qkv[0], qkv[1], qkv[2], qs.sbias, qs.batch, qs.q, qs.q, heads);
       x = write(x, apply(w.os, ctx), qs.wmask);
       // cross
       xn = ln(w.n2, x);
@@ -267,6 +268,21 @@ class LowResCrossGraph {
   };
 
   Node apply(const Lin& p, Node in) { return zf::apple::linear(g_, in, p.w, p.b); }
+  // Projections of the same rows in one matmul: their weights stacked
+  // (weight-sized), the rows read once, each output sliced back out.
+  std::vector<Node> apply_fused(const std::vector<const Lin*>& ps, Node in) {
+    std::vector<Node> ws, bs;
+    for (const Lin* p : ps) {
+      ws.push_back(p->w);
+      bs.push_back(p->b);
+    }
+    const Node all = zf::apple::linear(g_, in, g_.concat(ws, 0), g_.concat(bs, 0));
+    std::vector<Node> out;
+    for (std::size_t i = 0; i < ps.size(); ++i) {
+      out.push_back(g_.slice(all, 1, static_cast<int>(i * HD), static_cast<int>(HD)));
+    }
+    return out;
+  }
 
   zf::apple::Graph& g_;
   std::vector<Node> ids_;

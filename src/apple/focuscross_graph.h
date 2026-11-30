@@ -81,22 +81,20 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
       // (at the first level r = 1: no gate, an even bias that changes nothing)
       Node wn = wln(wf.nw, w);
       const Node bias = r.valid() ? g.add(cbias, g.log(g.add(r, g.constant(kFocusEps)))) : cbias;
-      Node uw = this->apply(wf.ow, attend(this->apply(wf.qw, wn), this->apply(wf.kw, wn), this->apply(wf.vw, wn),
-                                          bias, b, m, m).first);
+      const auto wqkv = this->apply_fused({&wf.qw, &wf.kw, &wf.vw}, wn);
+      Node uw = this->apply(wf.ow, attend(wqkv[0], wqkv[1], wqkv[2], bias, b, m, m).first);
       if (r.valid()) uw = g.mul(uw, g.reshape(r, {b * m, 1}));
       w = write(w, uw, wmask);
       // query self attention
       Node xn = qln(wl.n1, x);
-      x = write(x,
-                this->apply(wl.os, attend(this->apply(wl.qs, xn), this->apply(wl.ks, xn), this->apply(wl.vs, xn),
-                                          qs.sbias, b, q, q).first),
-                qs.wmask);
+      const auto qkv = this->apply_fused({&wl.qs, &wl.ks, &wl.vs}, xn);
+      x = write(x, this->apply(wl.os, attend(qkv[0], qkv[1], qkv[2], qs.sbias, b, q, q).first), qs.wmask);
       // cross attention, and the relevance it reads: r = 1 - exp(-s), s the
       // attention a row got, summed over the real query rows, over heads
       xn = qln(wl.n2, x);
       const Node mn = wln(wl.nm, w);
-      const auto [ctx, p] = attend(this->apply(wl.qc, xn), this->apply(wl.kc, mn), this->apply(wl.vc, mn), cbias, b,
-                                   q, m);
+      const auto kv = this->apply_fused({&wl.kc, &wl.vc}, mn);
+      const auto [ctx, p] = attend(this->apply(wl.qc, xn), kv[0], kv[1], cbias, b, q, m);
       x = write(x, this->apply(wl.oc, ctx), qs.cmask);
       const Node s = g.div(g.sum(g.mul(p, live), {1, 2}), g.constant(static_cast<double>(Heads)));
       r = g.sub(g.constant(1.0), g.exp(g.neg(s)));
