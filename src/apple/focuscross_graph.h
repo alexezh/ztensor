@@ -118,8 +118,7 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
 
   // x (rows of kStream) += mask · u (rows of kHidden), into the state.
   Node write(Node x0, Node u, Node mask) {
-    const int at = static_cast<int>(Base::kHiddenOffset);
-    return g_.add(x0, g_.pad(g_.mul(u, mask), 1, at, Base::kS - at - Base::kH));
+    return this->add_into(x0, {{static_cast<int>(Base::kHiddenOffset), g_.mul(u, mask)}}, Base::kH);
   }
 
   // nn.h's attention, with its probabilities too: [batch, heads, nq, nk].
