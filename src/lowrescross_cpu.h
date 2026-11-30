@@ -5,7 +5,11 @@
 //
 // A batch's rows are stacked into one matrix, so every projection and
 // feed-forward is one matrix product over the whole batch (the GEMM path of
-// Linear), and attention runs per pass over that pass's rows only:
+// Linear). A layer's Q, K and V are one product (the memory side's K and V
+// another): the facade's three Linears stacked into one, made again when
+// the weights' version moves, the rows read once; attention reads Q, K and
+// V where the product left them, and their gradients go back into the
+// facade's Linears. Attention runs per pass over that pass's rows only:
 // passes never see each other. The row-wise work (layer norms) and the
 // per-pass attention can run on a thread pool (set_pool); results do not
 // depend on how many threads it has. None by default: those loops are tens
@@ -25,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -85,10 +90,7 @@ class LowResCrossCpu {
     mrows_ = 0;
     sb_.clear();
     sl_.clear();
-    for (Acts& l : acts_) {
-      l.gkm.clear();
-      l.gvm.clear();
-    }
+    for (Acts& l : acts_) l.gkvm.clear();
   }
   std::size_t add_memory(Weights& w, const std::vector<Input>& rows) {
     add_memories(w, {&rows});
@@ -110,7 +112,7 @@ class LowResCrossCpu {
       mstats_.erase(mstats_.begin() + static_cast<std::ptrdiff_t>(r));
       for (Acts& l : acts_) {
         erase_row(&l.mn, r, kStream);
-        for (auto* v : {&l.kc_, &l.vc_, &l.gkm, &l.gvm}) erase_row(v, r, HD);
+        for (auto* v : {&l.kvc_, &l.gkvm}) erase_row(v, r, 2 * HD);
       }
     }
     mrows_ -= rows.size();
@@ -133,13 +135,13 @@ class LowResCrossCpu {
   }
   void backward_memories(Weights& w) {
     if (!shared_) throw std::logic_error("LowResCross: backward_memories() without memories");
+    sync_fused(w);
     d_m_.swap(d_m_extra_);
     d_m_.resize(mrows_ * kStream, T{});
     for (std::size_t li = acts_.size(); li-- > 0;) {
       Acts& l = acts_[li];
-      if (mrows_ > 0) memory_backward(w.layers[li], l, l.gkm, l.gvm);
-      zeroed(&l.gkm, mrows_ * HD);
-      zeroed(&l.gvm, mrows_ * HD);
+      if (mrows_ > 0) memory_backward(w.layers[li], *fused_.layers[li], l, l.gkvm);
+      zeroed(&l.gkvm, mrows_ * 2 * HD);
     }
     for (std::size_t j = 0; j < mrows_; ++j) w.identity_backward(memory_[j], d_m_.data() + j * kStream);
     zeroed(&d_m_extra_, mrows_ * kStream);
@@ -160,6 +162,7 @@ class LowResCrossCpu {
 
   std::vector<std::vector<StateGrad>> backward_batch(Weights& w, const std::vector<Tensor<T, Q, kHidden>>& d_readout) {
     if (d_readout.size() != nb_) throw std::invalid_argument("LowResCross: one gradient per pass");
+    sync_fused(w);
     zeroed(&d_, rows_ * kStream);
     for (std::size_t b = 0; b < nb_; ++b) {
       for (std::size_t i = 0; i < query_size(b); ++i) {
@@ -174,7 +177,7 @@ class LowResCrossCpu {
       d_m_.swap(d_m_extra_);
     }
     for (std::size_t li = acts_.size(); li-- > 0;) {
-      layer_backward(w.layers[li], acts_[li], li == 0 ? x0_ : acts_[li - 1].x3);
+      layer_backward(w.layers[li], *fused_.layers[li], acts_[li], li == 0 ? x0_ : acts_[li - 1].x3);
     }
     // Id embeddings: the learned id fields of every row.
     for (std::size_t i = 0; i < rows_; ++i) w.identity_backward(queries_[i], d_.data() + i * kStream);
@@ -201,12 +204,72 @@ class LowResCrossCpu {
   struct Acts {
     std::vector<T> xn1, x1, xn2, x2, xn3, x3;  // rows x kStream
     std::vector<T> mn;                          // mrows x kStream
-    std::vector<T> q, k, v, ctx, qc_, ctx_c;    // rows x HD
-    std::vector<T> kc_, vc_;                    // mrows x HD
-    std::vector<T> gkm, gvm;                    // shared memories' K, V gradients
+    std::vector<T> qkv;                         // rows x 3 HD: Q, K, V side by side
+    std::vector<T> ctx, qc_, ctx_c;             // rows x HD
+    std::vector<T> kvc_;                        // mrows x 2 HD: the cross K, V
+    std::vector<T> gkvm;                        // shared memories' K, V gradients
     std::vector<T> ps, pc;                      // attention probabilities
     std::vector<T> pre, act;                    // rows x Ffn
     std::vector<RowStats> s1, s2, s3;           // n1, n2, n3's row statistics
+  };
+
+  // A layer's projections of the same rows stacked into one Linear: the
+  // facade's weights copied in, [out, in] rows one after another.
+  struct Fused {
+    Linear<T, kStream, 3 * HD> qkv;  // qs, ks, vs
+    Linear<T, kStream, 2 * HD> kv;   // kc, vc (the memory side)
+  };
+  using Proj = typename Weights::Proj;
+
+  template <typename F>
+  static void stack(F& f, std::initializer_list<const Proj*> ps) {
+    std::size_t o = 0;
+    for (const Proj* p : ps) {
+      std::copy(p->weight().data(), p->weight().data() + HD * kStream, f.weight().data() + o * kStream);
+      std::copy(p->bias().data(), p->bias().data() + HD, f.bias().data() + o);
+      o += HD;
+    }
+  }
+  // f's gradients added into the facade's Linears, and f's cleared.
+  template <typename F>
+  static void unstack_grads(F& f, std::initializer_list<Proj*> ps) {
+    std::size_t o = 0;
+    for (Proj* p : ps) {
+      const auto* dw = f.weight_grad().data() + o * kStream;
+      auto* to = p->weight_grad().data();
+      for (std::size_t i = 0; i < HD * kStream; ++i) to[i] += dw[i];
+      const auto* db = f.bias_grad().data() + o;
+      for (std::size_t i = 0; i < HD; ++i) p->bias_grad().data()[i] += db[i];
+      o += HD;
+    }
+    f.zero_grad();
+  }
+  // The stacked weights of every layer, from the weights of this version.
+  void sync_fused(const Weights& w) {
+    if (fused_.version == w.version && fused_.layers.size() == w.layers.size()) return;
+    fused_.layers.resize(w.layers.size());
+    for (std::size_t li = 0; li < w.layers.size(); ++li) {
+      if (!fused_.layers[li]) fused_.layers[li] = std::make_unique<Fused>();
+      const WLayer& l = w.layers[li];
+      stack(fused_.layers[li]->qkv, {&l.qs, &l.ks, &l.vs});
+      stack(fused_.layers[li]->kv, {&l.kc, &l.vc});
+    }
+    fused_.version = w.version;
+  }
+  // The layers' Fused, of the weights' version `version`. A copy starts
+  // empty and makes its own from its weights.
+  struct FusedCache {
+    std::vector<std::unique_ptr<Fused>> layers;
+    std::uint64_t version = ~std::uint64_t{0};
+    FusedCache() = default;
+    FusedCache(const FusedCache&) {}
+    FusedCache& operator=(const FusedCache&) {
+      layers.clear();
+      version = ~std::uint64_t{0};
+      return *this;
+    }
+    FusedCache(FusedCache&&) = default;
+    FusedCache& operator=(FusedCache&&) = default;
   };
 
   static void zeroed(std::vector<T>* v, std::size_t n) { v->assign(n, T{}); }
@@ -237,14 +300,14 @@ class LowResCrossCpu {
     kv_version_ = w.version;
     load_memory(w, r0);
     for (std::size_t li = 0; li < acts_.size(); ++li) {
-      memory_forward(w.layers[li], acts_[li], r0);
-      acts_[li].gkm.resize(mrows_ * HD, T{});
-      acts_[li].gvm.resize(mrows_ * HD, T{});
+      memory_forward(w.layers[li], *fused_.layers[li], acts_[li], r0);
+      acts_[li].gkvm.resize(mrows_ * 2 * HD, T{});
     }
   }
 
   // memory_'s rows from r0 on into m_ and their masks and norm statistics.
   void load_memory(const Weights& w, std::size_t r0) {
+    sync_fused(w);
     mrows_ = memory_.size();
     m_.resize(r0 * kStream);
     mmask_.resize(r0 * kStream);
@@ -267,6 +330,7 @@ class LowResCrossCpu {
 
   // The passes, over the memory already loaded (mb_ / ml_ place each pass's).
   void run_passes(Weights& w, const std::vector<const std::vector<Input>*>& queries) {
+    sync_fused(w);
     nb_ = queries.size();
     qo_.assign(nb_ + 1, 0);
     so_.assign(nb_ + 1, 0);
@@ -298,7 +362,7 @@ class LowResCrossCpu {
     }
     const std::vector<T>* x = &x0_;
     for (std::size_t li = 0; li < acts_.size(); ++li) {
-      layer_forward(w.layers[li], acts_[li], *x);
+      layer_forward(w.layers[li], *fused_.layers[li], acts_[li], *x);
       x = &acts_[li].x3;
     }
     final_ = x;
@@ -306,21 +370,20 @@ class LowResCrossCpu {
 
   // A layer's memory side for rows r0 on: the rows' norm, then the cross K
   // and V.
-  void memory_forward(const WLayer& wl, Acts& l, std::size_t r0) {
+  void memory_forward(const WLayer& wl, const Fused& f, Acts& l, std::size_t r0) {
     const std::size_t n = mrows_ - r0;
     l.mn.resize(mrows_ * kStream);
-    l.kc_.resize(mrows_ * HD);
-    l.vc_.resize(mrows_ * HD);
+    l.kvc_.resize(mrows_ * 2 * HD);
     if (n == 0) return;
     wl.nm.forward_rows_from(mstats_.data() + r0, m_.data() + r0 * kStream, l.mn.data() + r0 * kStream, n,
                             mmask_.data() + r0 * kStream, pool_);
-    wl.kc.forward_into(l.mn.data() + r0 * kStream, l.kc_.data() + r0 * HD, n);
-    wl.vc.forward_into(l.mn.data() + r0 * kStream, l.vc_.data() + r0 * HD, n);
+    f.kv.forward_into(l.mn.data() + r0 * kStream, l.kvc_.data() + r0 * 2 * HD, n);
   }
-  // Its backward from the gradients on K and V; adds into d_m_.
-  void memory_backward(WLayer& wl, Acts& l, const std::vector<T>& gk, const std::vector<T>& gv) {
-    linear_back(wl.kc, l.mn, gk, mrows_, &gm_);
-    linear_back_add(wl.vc, l.mn, gv, mrows_, &gm_);
+  // Its backward from the gradients on K and V (side by side, as kvc_);
+  // adds into d_m_.
+  void memory_backward(WLayer& wl, Fused& f, Acts& l, const std::vector<T>& gkv) {
+    linear_back(f.kv, l.mn, gkv, mrows_, &gm_);
+    unstack_grads(f.kv, {&wl.kc, &wl.vc});
     norm_back(wl.nm, m_, gm_, mrows_, mmask_.data(), mstats_, &d_m_);
   }
 
@@ -336,12 +399,6 @@ class LowResCrossCpu {
   static void linear_back(L& l, const std::vector<T>& x, const std::vector<T>& d_out, std::size_t rows,
                           std::vector<T>* dx) {
     zeroed(dx, rows * L::in_dim);
-    if (rows > 0) l.backward_into(x.data(), d_out.data(), dx->data(), rows);
-  }
-  // Adds dL/dx into *dx.
-  template <typename L>
-  static void linear_back_add(L& l, const std::vector<T>& x, const std::vector<T>& d_out, std::size_t rows,
-                              std::vector<T>* dx) {
     if (rows > 0) l.backward_into(x.data(), d_out.data(), dx->data(), rows);
   }
 
@@ -390,17 +447,17 @@ class LowResCrossCpu {
     }
   }
 
-  void layer_forward(const WLayer& wl, Acts& l, const std::vector<T>& x) {
+  void layer_forward(const WLayer& wl, const Fused& f, Acts& l, const std::vector<T>& x) {
     // self
     norm(wl.n1, x, rows_, qmask_.data(), &l.s1, &l.xn1);
-    linear(wl.qs, l.xn1, rows_, &l.q);
-    linear(wl.ks, l.xn1, rows_, &l.k);
-    linear(wl.vs, l.xn1, rows_, &l.v);
+    linear(f.qkv, l.xn1, rows_, &l.qkv);
     l.ctx.resize(rows_ * HD);
     l.ps.resize(so_[nb_]);
     each_pass([&](std::size_t b) {
-      const std::size_t o = qo_[b] * HD, n = query_size(b);
-      Attn::attend(l.q.data() + o, l.k.data() + o, l.v.data() + o, n, n, l.ps.data() + so_[b], l.ctx.data() + o);
+      const T* q = l.qkv.data() + qo_[b] * 3 * HD;
+      const std::size_t n = query_size(b);
+      Attn::attend(q, q + HD, q + 2 * HD, n, n, l.ps.data() + so_[b], l.ctx.data() + qo_[b] * HD, nullptr, 3 * HD,
+                   3 * HD);
     });
     linear(wl.os, l.ctx, rows_, &u_);
     l.x1 = x;
@@ -409,16 +466,17 @@ class LowResCrossCpu {
     norm(wl.n2, l.x1, rows_, qmask_.data(), &l.s2, &l.xn2);
     l.x2 = l.x1;
     if (mrows_ > 0) {
-      if (!shared_) memory_forward(wl, l, 0);
+      if (!shared_) memory_forward(wl, f, l, 0);
       linear(wl.qc, l.xn2, rows_, &l.qc_);
       zeroed(&l.ctx_c, rows_ * HD);
       l.pc.resize(co_[nb_]);
       each_pass([&](std::size_t b) {
         const std::size_t nm = memory_size(b);
         if (nm == 0) return;
-        const std::size_t o = qo_[b] * HD, mo = mb_[b] * HD;
-        Attn::attend(l.qc_.data() + o, l.kc_.data() + mo, l.vc_.data() + mo, query_size(b), nm, l.pc.data() + co_[b],
-               l.ctx_c.data() + o);
+        const std::size_t o = qo_[b] * HD;
+        const T* kv = l.kvc_.data() + mb_[b] * 2 * HD;
+        Attn::attend(l.qc_.data() + o, kv, kv + HD, query_size(b), nm, l.pc.data() + co_[b], l.ctx_c.data() + o,
+                     nullptr, HD, 2 * HD);
       });
       linear(wl.oc, l.ctx_c, rows_, &u_);
       add_masked(&l.x2, u_, cmask_);
@@ -435,7 +493,7 @@ class LowResCrossCpu {
 
   // d_ holds dL/d(layer output) and becomes dL/d(layer input); d_m_ gets
   // the memory rows' share. `x` is the layer's input.
-  void layer_backward(WLayer& wl, Acts& l, const std::vector<T>& x) {
+  void layer_backward(WLayer& wl, Fused& f, Acts& l, const std::vector<T>& x) {
     // feed-forward
     masked_hidden_grad(d_, mask_, &g_);
     linear_back(wl.f2, l.act, g_, rows_, &ga_);
@@ -450,18 +508,15 @@ class LowResCrossCpu {
       linear_back(wl.oc, l.ctx_c, g_, rows_, &gc_);
       zeroed(&gq_, rows_ * HD);
       // Shared memories gather their K, V gradients over the passes.
-      std::vector<T>& gk = shared_ ? l.gkm : gk_;
-      std::vector<T>& gv = shared_ ? l.gvm : gv_;
-      if (!shared_) {
-        zeroed(&gk_, mrows_ * HD);
-        zeroed(&gv_, mrows_ * HD);
-      }
+      std::vector<T>& gkv = shared_ ? l.gkvm : gkv_;
+      if (!shared_) zeroed(&gkv_, mrows_ * 2 * HD);
       const auto back = [&](std::size_t b) {
         const std::size_t nm = memory_size(b);
         if (nm == 0) return;
-        const std::size_t o = qo_[b] * HD, mo = mb_[b] * HD;
-        Attn::attend_back(l.qc_.data() + o, l.kc_.data() + mo, l.vc_.data() + mo, l.pc.data() + co_[b], gc_.data() + o,
-                    query_size(b), nm, gq_.data() + o, gk.data() + mo, gv.data() + mo);
+        const std::size_t o = qo_[b] * HD, mo = mb_[b] * 2 * HD;
+        const T* kv = l.kvc_.data() + mo;
+        Attn::attend_back(l.qc_.data() + o, kv, kv + HD, l.pc.data() + co_[b], gc_.data() + o, query_size(b), nm,
+                          gq_.data() + o, gkv.data() + mo, gkv.data() + mo + HD, nullptr, nullptr, HD, 2 * HD);
       };
       // Passes that share a memory add into the same rows: one at a time.
       if (shared_) {
@@ -471,22 +526,21 @@ class LowResCrossCpu {
       }
       linear_back(wl.qc, l.xn2, gq_, rows_, &gs_);
       norm_back(wl.n2, l.x1, gs_, rows_, qmask_.data(), l.s2, &d_);
-      if (!shared_) memory_backward(wl, l, gk_, gv_);
+      if (!shared_) memory_backward(wl, f, l, gkv_);
     }
     // self
     masked_hidden_grad(d_, mask_, &g_);
     linear_back(wl.os, l.ctx, g_, rows_, &gc_);
-    zeroed(&gq_, rows_ * HD);
-    zeroed(&gk_, rows_ * HD);
-    zeroed(&gv_, rows_ * HD);
+    zeroed(&gqkv_, rows_ * 3 * HD);
     each_pass([&](std::size_t b) {
-      const std::size_t o = qo_[b] * HD, n = query_size(b);
-      Attn::attend_back(l.q.data() + o, l.k.data() + o, l.v.data() + o, l.ps.data() + so_[b], gc_.data() + o, n, n,
-                  gq_.data() + o, gk_.data() + o, gv_.data() + o);
+      const T* q = l.qkv.data() + qo_[b] * 3 * HD;
+      T* gq = gqkv_.data() + qo_[b] * 3 * HD;
+      const std::size_t n = query_size(b);
+      Attn::attend_back(q, q + HD, q + 2 * HD, l.ps.data() + so_[b], gc_.data() + qo_[b] * HD, n, n, gq, gq + HD,
+                        gq + 2 * HD, nullptr, nullptr, 3 * HD, 3 * HD);
     });
-    linear_back(wl.qs, l.xn1, gq_, rows_, &gs_);
-    linear_back_add(wl.ks, l.xn1, gk_, rows_, &gs_);
-    linear_back_add(wl.vs, l.xn1, gv_, rows_, &gs_);
+    linear_back(f.qkv, l.xn1, gqkv_, rows_, &gs_);
+    unstack_grads(f.qkv, {&wl.qs, &wl.ks, &wl.vs});
     norm_back(wl.n1, x, gs_, rows_, qmask_.data(), l.s1, &d_);
   }
 
@@ -509,7 +563,8 @@ class LowResCrossCpu {
   // share of the memory rows waiting for backward().
   std::vector<T> d_, d_m_, d_m_extra_;
   // Scratch, reused across calls.
-  std::vector<T> u_, g_, ga_, gs_, gc_, gq_, gk_, gv_, gm_, row_;
+  std::vector<T> u_, g_, ga_, gs_, gc_, gq_, gqkv_, gkv_, gm_, row_;
+  FusedCache fused_;  // each layer's projections stacked (sync_fused)
 };
 
 }  // namespace zf
