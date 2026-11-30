@@ -36,6 +36,10 @@ namespace apple {
 // Whether this machine has a Metal device.
 bool available();
 
+// Bytes the Metal device has allocated for this process now (its buffers,
+// MPSGraph's intermediates among them).
+std::size_t allocated_bytes();
+
 // Memory the CPU and the GPU share: n floats or n int32s. Copies share the
 // memory (a handle).
 class Buffer {

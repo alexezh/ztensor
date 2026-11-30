@@ -40,6 +40,8 @@ std::size_t count(NSArray<NSNumber*>* shape) {
 
 bool available() { return device() != nil; }
 
+std::size_t allocated_bytes() { return device() != nil ? static_cast<std::size_t>([device() currentAllocatedSize]) : 0; }
+
 // --- Buffer -------------------------------------------------------------------
 
 struct Buffer::Impl {

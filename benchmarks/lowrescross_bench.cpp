@@ -8,6 +8,12 @@
 //         every 100 ms while the case ran; idle shows the baseline
 //
 //   lowrescross_bench [seconds per case = 3]
+//
+// --mem <batch> [M = 32] [seconds = 3]: only the GPU's training step
+// (step_batch + sgd) at one batch, then the memory it took: the Metal
+// device's allocation after the steps, and the process's peak footprint
+// (unified memory: the GPU's buffers count). One batch a process, so the
+// peak is that batch's.
 
 #include <array>
 #include <atomic>
@@ -22,7 +28,9 @@
 #include <thread>
 #include <vector>
 
+#include <libproc.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include "focuscross.h"
 #include "loss.h"
@@ -109,10 +117,11 @@ Row random_row(std::mt19937& rng) {
 // readout 1 into the memory rows.
 constexpr std::size_t kChoices = 16;
 
+template <std::size_t M>
 struct Heads {
   using Node = zf::apple::Node;
   zf::Linear<float, Layout::kState, kChoices> choice;
-  zf::LowResPointer<float, Layout, kM, 16> pointer;
+  zf::LowResPointer<float, Layout, M, 16> pointer;
   std::vector<std::size_t> picked, target;
 
   template <typename Visit>
@@ -147,7 +156,7 @@ struct Heads {
     for (std::size_t b = 0; b < picked.size(); ++b) {
       in[n.live].data()[b] = 1.0f;
       in[n.hot_c].data()[b * kChoices + picked[b]] = 1.0f;
-      in[n.hot_t].data()[b * kM + target[b]] = 1.0f;
+      in[n.hot_t].data()[b * M + target[b]] = 1.0f;
     }
   }
   void read(const Nodes&, const zf::LowResGraphOutputs&) {}
@@ -201,16 +210,73 @@ void measure(const char* name, std::size_t examples, double seconds, const std::
               examples * n / wall, 100.0 * cpu / wall, gpu);
 }
 
+// The process's peak physical footprint so far.
+double peak_footprint_mb() {
+  rusage_info_v4 ri{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&ri)) != 0) return -1.0;
+  return ri.ri_lifetime_max_phys_footprint / 1e6;
+}
+
+#if defined(ZTENSOR_APPLE_GPU)
+template <std::size_t M>
+int run_mem(std::size_t n, double seconds) {
+  using C = zf::LowResCross<float, Layout, kQ, M, 4, 16, 128>;
+  std::mt19937 rng(1);
+  C cross(kLevels);
+  cross.randomize(rng);
+  Heads<M> heads;
+  heads.choice.randomize(rng);
+  heads.pointer.randomize(rng);
+  std::vector<std::vector<Row>> queries(n), memory(n);
+  for (std::size_t b = 0; b < n; ++b) {
+    for (std::size_t i = 0; i < kQ; ++i) queries[b].push_back(random_row(rng));
+    for (std::size_t j = 0; j < M; ++j) memory[b].push_back(random_row(rng));
+    heads.picked.push_back(rng() % kChoices);
+    heads.target.push_back(rng() % M);
+  }
+  std::vector<zf::LowResPass<Row>> batch;
+  for (std::size_t b = 0; b < n; ++b) batch.push_back({&queries[b], &memory[b]});
+  cross.set_device(zf::LowResDevice::kApple);
+  const double before = peak_footprint_mb();
+  std::printf("rows %zu, Q %zu, M %zu, batch %zu: memory rows [%zu, %zu] = %.1f MB\n", Layout::kWidth, kQ, M, n,
+              n * M, Layout::kWidth, 4.0 * n * M * Layout::kWidth / 1e6);
+  measure(("gpu step_batch+sgd b" + std::to_string(n)).c_str(), n, seconds, [&] {
+    cross.zero_grad();
+    heads.visit_layers([](auto& l) { l.zero_grad(); });
+    cross.step_batch(batch, heads);
+    cross.apply_sgd(1e-6f);
+    heads.visit_layers([](auto& l) { l.apply_sgd(1e-6f); });
+  });
+  std::printf("  metal allocated %.1f MB   peak footprint %.1f MB (%.1f MB before the GPU)\n",
+              zf::apple::allocated_bytes() / 1e6, peak_footprint_mb(), before);
+  return 0;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 2 && std::strcmp(argv[1], "--mem") == 0) {
+#if defined(ZTENSOR_APPLE_GPU)
+    const std::size_t n = std::strtoul(argv[2], nullptr, 10);
+    const std::size_t m = argc > 3 ? std::strtoul(argv[3], nullptr, 10) : 32;
+    const double secs = argc > 4 ? std::atof(argv[4]) : 3.0;
+    if (m == 12) return run_mem<12>(n, secs);
+    if (m == 32) return run_mem<32>(n, secs);
+    if (m == 64) return run_mem<64>(n, secs);
+    std::fprintf(stderr, "--mem: M is 12, 32 or 64\n");
+#else
+    std::fprintf(stderr, "--mem needs the GPU build\n");
+#endif
+    return 1;
+  }
   const double seconds = argc > 1 ? std::atof(argv[1]) : 3.0;
   std::mt19937 rng(1);
   Cross cross(kLevels);
   cross.randomize(rng);
   std::size_t weights = 0;
   zf::visit_params(cross, [&](auto& t) { weights += t.size(); });
-  Heads heads;
+  Heads<kM> heads;
   heads.choice.randomize(rng);
   heads.pointer.randomize(rng);
 
