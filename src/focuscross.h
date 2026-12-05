@@ -16,6 +16,19 @@
 //                     summed over the pass's query rows, averaged over heads
 //   ffn        h   += mask · W_2 relu(W_1 x̂'')
 //
+// The focus: before the stack, each workspace row is scored once against
+// the queries, and the score biases every level's cross attention:
+//
+//   S_ji  = (F_q LN(x0_j)) · (F_k LN(m0_i)) / sqrt(HD)
+//   z_i   = log mean_j exp(S_ji)               over the pass's query rows
+//   cross += lambda · log sigma(z_i)           on every query's score of row i
+//
+// A row is raised for every query and head when any query finds it
+// relevant (log-mean-exp: a smooth max, so every query row's gradient
+// reaches the scorer); log sigma <= 0 only lowers. focus(b) is sigma(z):
+// what to inspect. lambda (Weights::focus_lambda, kFocusLambda) 0 is no
+// focus bias -- FocusCross as it was.
+//
 // The relevance r is continuous, so the loss reaches it: a row matters when
 // the queries look at it, and a row that matters both takes part in the
 // workspace's attention (as a key, through log(r + eps)) and is changed by
@@ -91,6 +104,10 @@ class FocusCross {
     ++w_.version;
   }
 
+  // The focus bias's lambda (0: none); before the first batch.
+  void set_focus_lambda(double lambda) { w_.focus_lambda = lambda; }
+  double focus_lambda() const { return w_.focus_lambda; }
+
   // Every pass of `batch` at once: each pass's queries over its workspace.
   void forward_batch(const std::vector<Pass>& batch) {
     pick(batch.size());
@@ -160,6 +177,12 @@ class FocusCross {
     return each([&](const auto& e) { return e.relevance(b, level); });
   }
 
+  // Pass b's focus of each workspace row, sigma(z_i) in (0, 1); nullptr with
+  // no focus bias.
+  const T* focus(std::size_t b = 0) const {
+    return each([&](const auto& e) { return e.focus(b); });
+  }
+
   // `d_readout[b]` on pass b's readouts. Adds into the parameter gradients;
   // returns dL/d(input state) per pass, per query row.
   std::vector<std::vector<StateGrad>> backward_batch(const std::vector<Hidden>& d_readout) {
@@ -200,6 +223,13 @@ class FocusCross {
   void visit_layers(Visit&& visit) {
     ++w_.version;
     w_.visit_layers(visit);
+  }
+  // LowResCross's layers alone, in its order: a LowResCross's file read
+  // into this one (the workspace attention and the scorer left as they are).
+  template <typename Visit>
+  void visit_lowres_layers(Visit&& visit) {
+    ++w_.version;
+    w_.LowResCrossWeights<T, Layout, HD, Ffn>::visit_layers(visit);
   }
   void zero_grad() {
     w_.visit_layers([](auto& l) { l.zero_grad(); });

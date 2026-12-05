@@ -287,6 +287,56 @@ TEST(FocusCross, APointerTrainsThroughTheWorkspace) {
   EXPECT_LT(epoch(false), 0.1 * before);
 }
 
+// The focus (focuscross.h): sigma(z) of each workspace row, in (0, 1); with
+// lambda 0 none -- the scorer reads nothing and learns nothing; and a row the
+// scorer raises gets more of the cross attention.
+TEST(FocusCross, TheFocusBiasesTheCrossAttention) {
+  std::mt19937 rng(23);
+  const Example ex = random_example(rng, 3, 4);
+  FocusD f(2);
+  f.randomize(rng);
+  f.forward(ex.queries, ex.workspace);
+  ASSERT_NE(f.focus(0), nullptr);
+  for (std::size_t j = 0; j < 4; ++j) {
+    EXPECT_GT(f.focus(0)[j], 0.0);
+    EXPECT_LT(f.focus(0)[j], 1.0);
+  }
+  // lambda 0: no focus, and the scorer gets no gradient.
+  FocusD off = f;
+  off.set_focus_lambda(0.0);
+  off.forward(ex.queries, ex.workspace);
+  EXPECT_EQ(off.focus(0), nullptr);
+  off.zero_grad();
+  off.backward(FocusD::Hidden{});
+  double scorer = 0.0;
+  std::size_t tensors = 0, total = 0;
+  zf::visit_grads(off, [&](auto&) { ++total; });
+  zf::visit_grads(off, [&](auto& t) {
+    // The scorer's: the last eight tensors (nq, nm, fq, fk: two each).
+    if (++tensors + 8 > total) {
+      for (std::size_t i = 0; i < t.size(); ++i) scorer += std::abs(t.data()[i]);
+    }
+  });
+  EXPECT_EQ(scorer, 0.0);
+
+  // A strong focus (lambda 4): the most focused row's share of the first
+  // level's relevance over the least focused row's grows.
+  FocusD strong = f;
+  strong.set_focus_lambda(4.0);
+  strong.forward(ex.queries, ex.workspace);
+  std::size_t top = 0;
+  for (std::size_t j = 1; j < 4; ++j) {
+    if (strong.focus(0)[j] > strong.focus(0)[top]) top = j;
+  }
+  std::size_t low = top == 0 ? 1 : 0;
+  for (std::size_t j = 0; j < 4; ++j) {
+    if (strong.focus(0)[j] < strong.focus(0)[low]) low = j;
+  }
+  const double ratio_off = off.relevance(0, 0)[top] / off.relevance(0, 0)[low];
+  const double ratio_on = strong.relevance(0, 0)[top] / strong.relevance(0, 0)[low];
+  EXPECT_GT(ratio_on, ratio_off);
+}
+
 #if defined(ZTENSOR_APPLE_GPU)
 
 template <typename Model>
@@ -349,6 +399,8 @@ TEST(FocusCross, ForwardAndBackwardOnTheGpuMatchTheCpu) {
         EXPECT_NEAR(c.gpu.relevance(b, level)[j], c.cpu.relevance(b, level)[j], 1e-5f) << b << " " << level;
       }
     }
+    ASSERT_NE(c.gpu.focus(b), nullptr);
+    for (std::size_t j = 0; j < nm; ++j) EXPECT_NEAR(c.gpu.focus(b)[j], c.cpu.focus(b)[j], 1e-5f) << b << " " << j;
     for (std::size_t i = 0; i < c.ex[b].queries.size() * ToyLayout::kState; ++i) d[b].data()[i] = dist(rng);
     for (std::size_t i = 0; i < nm * ToyLayout::kWidth; ++i) {
       const float v = dist(rng);

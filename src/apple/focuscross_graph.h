@@ -43,17 +43,22 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
   struct Result {
     Node final_rows, rows;
     std::vector<Node> relevance;
+    Node focus;  // [batch * m]: sigma(z); none with no focus bias
   };
 
   // The weights, taken from `params` in FocusCrossWeights' visit order.
-  FocusCrossGraph(zf::apple::Graph& g, zf::apple::Params& params, std::size_t levels)
-      : Base(g, params, levels, false) {
+  FocusCrossGraph(zf::apple::Graph& g, zf::apple::Params& params, std::size_t levels, double lambda)
+      : Base(g, params, levels, false), lambda_(lambda) {
     for (std::size_t l = 0; l < levels; ++l) {
       Focus f;
       f.nw = Norm{params.next(), params.next()};
       for (Lin* p : {&f.qw, &f.kw, &f.vw, &f.ow}) *p = Lin{params.next(), params.next()};
       focus_.push_back(f);
     }
+    scorer_.nq = Norm{params.next(), params.next()};
+    scorer_.nm = Norm{params.next(), params.next()};
+    scorer_.fq = Lin{params.next(), params.next()};
+    scorer_.fk = Lin{params.next(), params.next()};
     if (!params.all_taken()) throw std::logic_error("FocusCrossGraph: parameters left over");
   }
 
@@ -72,6 +77,30 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
     // The real query rows, [b, 1, q, 1]: sbias is 0 for a row, kNoKey for padding.
     const Node live = g.reshape(g.greater(qs.sbias, g.constant(-1.0)), {b, 1, q, 1});
     Result out;
+    // The focus, once (focuscross.h): z = log-mean-exp over the real query
+    // rows of the scorer's scores, the bias lambda · log sigma(z) on every
+    // level's cross attention.
+    Node cross_bias = cbias;
+    if (lambda_ != 0.0) {
+      const int hd = static_cast<int>(HD);
+      const Node fq = g.reshape(this->apply(scorer_.fq, qln(scorer_.nq, qs.rows.rows)), {b, q, hd});
+      const Node fk = g.reshape(this->apply(scorer_.fk, wln(scorer_.nm, ws.rows)), {b, m, hd});
+      Node s = g.mul(g.matmul(fq, g.transpose(fk, 1, 2)), g.constant(1.0 / std::sqrt(static_cast<double>(HD))));
+      s = g.add(s, g.reshape(qs.sbias, {b, q, 1}));  // [b, q, m], padding out
+      // No max shift (MPSGraph has no gradient for a max reduction, even
+      // stopped): the scores held at 40 at most, and a floor under the sum
+      // for a padded pass (no query rows: no NaN from log 0).
+      const Node sc = g.neg(g.maximum(g.neg(s), g.constant(-40.0)));
+      const Node lse = g.log(g.add(g.sum(g.exp(sc), {1}), g.constant(1e-30)));  // [b, 1, m]
+      const Node nq = g.maximum(g.sum(g.reshape(live, {b, q, 1}), {1}), g.constant(1.0));
+      const Node z = g.sub(lse, g.log(nq));
+      // log sigma(z) = -log(1 + exp(-z)), z held above -30 (a bias of -30
+      // lambda at most: out of the softmax, its gradient spent).
+      const Node zc = g.maximum(z, g.constant(-30.0));
+      const Node log_sig = g.neg(g.log(g.add(g.constant(1.0), g.exp(g.neg(zc)))));
+      cross_bias = g.add(cbias, g.reshape(g.mul(log_sig, g.constant(lambda_)), {b, 1, 1, m}));
+      out.focus = g.reshape(g.sigmoid(z), {b * m});
+    }
     Node x = qs.rows.rows, w = ws.rows;
     Node r;  // [b, 1, 1, m]; none before the first cross attention
     for (std::size_t l = 0; l < this->layers_.size(); ++l) {
@@ -94,7 +123,7 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
       xn = qln(wl.n2, x);
       const Node mn = wln(wl.nm, w);
       const auto kv = this->apply_fused({&wl.kc, &wl.vc}, mn);
-      const auto [ctx, p] = attend(this->apply(wl.qc, xn), kv[0], kv[1], cbias, b, q, m);
+      const auto [ctx, p] = attend(this->apply(wl.qc, xn), kv[0], kv[1], cross_bias, b, q, m);
       x = write(x, this->apply(wl.oc, ctx), qs.cmask);
       const Node s = g.div(g.sum(g.mul(p, live), {1, 2}), g.constant(static_cast<double>(Heads)));
       r = g.sub(g.constant(1.0), g.exp(g.neg(s)));
@@ -112,6 +141,10 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
   struct Focus {
     Norm nw;
     Lin qw, kw, vw, ow;
+  };
+  struct Scorer {
+    Norm nq, nm;
+    Lin fq, fk;
   };
 
   // x (rows of kStream) += mask · u (rows of kHidden), into the state.
@@ -135,6 +168,8 @@ class FocusCrossGraph : public LowResCrossGraph<T, Layout, Heads, HD> {
   }
 
   std::vector<Focus> focus_;
+  Scorer scorer_;
+  double lambda_ = 0.0;
 };
 
 }  // namespace zf

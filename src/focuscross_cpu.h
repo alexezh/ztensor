@@ -47,6 +47,7 @@ class FocusCrossCpu {
     mo_.assign(nb_ + 1, 0);
     so_.assign(nb_ + 1, 0);
     co_.assign(nb_ + 1, 0);
+    fo_.assign(nb_ + 1, 0);
     wo_.assign(nb_ + 1, 0);
     queries_.clear();
     memory_.clear();
@@ -57,6 +58,7 @@ class FocusCrossCpu {
       mo_[b + 1] = mo_[b] + nm;
       so_[b + 1] = so_[b] + Heads * nq * nq;
       co_[b + 1] = co_[b] + Heads * nq * nm;
+      fo_[b + 1] = fo_[b] + nq * nm;
       wo_[b + 1] = wo_[b] + Heads * nm * nm;
       queries_.insert(queries_.end(), batch[b].queries->begin(), batch[b].queries->end());
       memory_.insert(memory_.end(), batch[b].memory->begin(), batch[b].memory->end());
@@ -85,6 +87,8 @@ class FocusCrossCpu {
       Layout::put_mask(mmask_.data() + j * kStream, memory_[j]);
       Layout::put_write_mask(mwmask_.data() + j * kHidden, memory_[j]);
     }
+    // Each workspace row's focus, once for the stack.
+    focus_forward(w);
     // Before the first cross attention every workspace row counts.
     ones_.assign(mrows_, T{1});
     acts_.resize(w.layers.size());
@@ -115,6 +119,9 @@ class FocusCrossCpu {
   T* memory_grad(std::size_t b) { return d_m_extra_.data() + mo_[b] * kStream; }
   // Pass b's workspace relevance after level `level`'s cross attention.
   const T* relevance(std::size_t b, std::size_t level) const { return acts_.at(level).r.data() + mo_[b]; }
+  // Pass b's focus of each workspace row, sigma(z) (nullptr with no focus
+  // bias).
+  const T* focus(std::size_t b) const { return lambda_ == 0.0 ? nullptr : focus_.data() + mo_[b]; }
 
   std::vector<std::vector<StateGrad>> backward_batch(Weights& w, const std::vector<Tensor<T, Q, kHidden>>& d_readout) {
     if (d_readout.size() != nb_) throw std::invalid_argument("FocusCross: one gradient per pass");
@@ -127,10 +134,12 @@ class FocusCrossCpu {
     }
     d_m_ = d_m_extra_;
     zeroed(&dr_, mrows_);  // the last level's relevance reaches nothing
+    zeroed(&dphi_, mrows_);
     for (std::size_t li = acts_.size(); li-- > 0;) {
       level_backward(w.layers[li], w.focus[li], acts_[li], li == 0 ? x0_ : acts_[li - 1].x3,
                      li == 0 ? m0_ : acts_[li - 1].w1);
     }
+    focus_backward(w);
     for (std::size_t i = 0; i < rows_; ++i) w.identity_backward(queries_[i], d_.data() + i * kStream);
     for (std::size_t j = 0; j < mrows_; ++j) w.identity_backward(memory_[j], d_m_.data() + j * kStream);
     zeroed(&d_m_extra_, mrows_ * kStream);
@@ -233,6 +242,87 @@ class FocusCrossCpu {
     }
   }
 
+  static T log_sigmoid(T z) { return std::min(z, T{}) - std::log1p(std::exp(-std::abs(z))); }
+
+  // The focus (focuscross.h): f_q = F_q LN(x0) per query row, f_k = F_k
+  // LN(m0) per workspace row, S_ji = f_q[j] . f_k[i] / sqrt(HD); a row's
+  // logit z_i = log-mean-exp over the pass's query rows of S_ji (a smooth
+  // max that every row's gradient reaches); its bias phi_i = lambda log
+  // sigma(z_i), added to every level's cross attention scores of row i.
+  void focus_forward(Weights& w) {
+    lambda_ = w.focus_lambda;
+    if (lambda_ == 0.0) return;
+    norm(w.scorer.nq, x0_, rows_, qmask_.data(), &fsq_, &fqn_);
+    linear(w.scorer.fq, fqn_, rows_, &fq_);
+    norm(w.scorer.nm, m0_, mrows_, mmask_.data(), &fsm_, &fmn_);
+    linear(w.scorer.fk, fmn_, mrows_, &fk_);
+    fz_.assign(mrows_, T{});
+    phi_.assign(mrows_, T{});
+    focus_.assign(mrows_, T{});
+    fa_.resize(fo_[nb_]);
+    const T scale = T{1} / std::sqrt(static_cast<T>(HD));
+    const T lambda = static_cast<T>(lambda_);
+    each_pass([&](std::size_t b) {
+      const std::size_t nq = query_size(b), nm = memory_size(b);
+      if (nq == 0) return;
+      for (std::size_t i = 0; i < nm; ++i) {
+        const T* k = fk_.data() + (mo_[b] + i) * HD;
+        T* a = fa_.data() + fo_[b] + i * nq;  // over the query rows: d z_i / d S_ji
+        T mx = T{};
+        for (std::size_t j = 0; j < nq; ++j) {
+          const T* q = fq_.data() + (qo_[b] + j) * HD;
+          T s = T{};
+          for (std::size_t d = 0; d < HD; ++d) s += q[d] * k[d];
+          a[j] = s * scale;
+          mx = j == 0 ? a[j] : std::max(mx, a[j]);
+        }
+        T sum = T{};
+        for (std::size_t j = 0; j < nq; ++j) sum += (a[j] = std::exp(a[j] - mx));
+        for (std::size_t j = 0; j < nq; ++j) a[j] /= sum;
+        const std::size_t row = mo_[b] + i;
+        fz_[row] = mx + std::log(sum) - std::log(static_cast<T>(nq));
+        phi_[row] = lambda * log_sigmoid(fz_[row]);
+        focus_[row] = T{1} / (T{1} + std::exp(-fz_[row]));
+      }
+    });
+  }
+
+  // dphi_ (summed over the levels' cross attention) back to the input rows:
+  // into d_ and d_m_, and the scorer's gradients.
+  void focus_backward(Weights& w) {
+    if (lambda_ == 0.0) return;
+    zeroed(&gfq_, rows_ * HD);
+    zeroed(&gfk_, mrows_ * HD);
+    const T scale = T{1} / std::sqrt(static_cast<T>(HD));
+    const T lambda = static_cast<T>(lambda_);
+    each_pass([&](std::size_t b) {
+      const std::size_t nq = query_size(b), nm = memory_size(b);
+      if (nq == 0) return;
+      for (std::size_t i = 0; i < nm; ++i) {
+        const std::size_t row = mo_[b] + i;
+        // d phi / d z = lambda (1 - sigma(z))
+        const T dz = dphi_[row] * lambda * (T{1} - focus_[row]);
+        if (dz == T{}) continue;
+        const T* a = fa_.data() + fo_[b] + i * nq;
+        const T* k = fk_.data() + row * HD;
+        T* gk = gfk_.data() + row * HD;
+        for (std::size_t j = 0; j < nq; ++j) {
+          const T ds = dz * a[j] * scale;
+          const T* q = fq_.data() + (qo_[b] + j) * HD;
+          T* gq = gfq_.data() + (qo_[b] + j) * HD;
+          for (std::size_t d = 0; d < HD; ++d) {
+            gq[d] += ds * k[d];
+            gk[d] += ds * q[d];
+          }
+        }
+      }
+    });
+    linear_back(w.scorer.fq, fqn_, gfq_, rows_, &gs_);
+    norm_back(w.scorer.nq, x0_, gs_, rows_, qmask_.data(), fsq_, &d_);
+    linear_back(w.scorer.fk, fmn_, gfk_, mrows_, &gm_);
+    norm_back(w.scorer.nm, m0_, gm_, mrows_, mmask_.data(), fsm_, &d_m_);
+  }
+
   // x, m: the level's query and workspace rows; r: the relevance from the
   // level before (ones at the first).
   void level_forward(const WLayer& wl, const WFocus& wf, Acts& l, const std::vector<T>& x, const std::vector<T>& m,
@@ -286,7 +376,8 @@ class FocusCrossCpu {
       if (nm == 0) return;
       const std::size_t o = qo_[b] * HD, mo = mo_[b] * HD;
       T* p = l.pc.data() + co_[b];
-      Attn::attend(l.qc.data() + o, l.kc.data() + mo, l.vc.data() + mo, nq, nm, p, l.ctx_c.data() + o);
+      Attn::attend(l.qc.data() + o, l.kc.data() + mo, l.vc.data() + mo, nq, nm, p, l.ctx_c.data() + o,
+                   lambda_ == 0.0 ? nullptr : phi_.data() + mo_[b]);
       T* rb = l.r.data() + mo_[b];
       for (std::size_t hi = 0; hi < Heads * nq; ++hi) {
         for (std::size_t j = 0; j < nm; ++j) rb[j] += p[hi * nm + j];
@@ -334,7 +425,7 @@ class FocusCrossCpu {
         const std::size_t o = qo_[b] * HD, mo = mo_[b] * HD;
         Attn::attend_back(l.qc.data() + o, l.kc.data() + mo, l.vc.data() + mo, l.pc.data() + co_[b],
                           gc_.data() + o, query_size(b), nm, gq_.data() + o, gk_.data() + mo, gv_.data() + mo,
-                          e_.data() + mo_[b]);
+                          e_.data() + mo_[b], lambda_ == 0.0 ? nullptr : dphi_.data() + mo_[b]);
       });
       linear_back(wl.qc, l.xn2, gq_, rows_, &gs_);
       norm_back(wl.n2, l.x1, gs_, rows_, qmask_.data(), l.s2, &d_);
@@ -397,7 +488,13 @@ class FocusCrossCpu {
   // rows [mo_[b], mo_[b+1]); so_ / co_ / wo_ place its query self, cross
   // and workspace self probabilities.
   std::size_t nb_ = 0, rows_ = 0, mrows_ = 0;
-  std::vector<std::size_t> qo_, mo_, so_, co_, wo_;
+  std::vector<std::size_t> qo_, mo_, so_, co_, wo_, fo_;
+  // The focus: lambda (0: none), the scorer's normed rows and projections,
+  // per pass and workspace row the query rows' share of its logit (fa_, at
+  // fo_[b] + i * nq), the logits, sigma of them, the bias, and its gradient.
+  double lambda_ = 0.0;
+  std::vector<RowStats> fsq_, fsm_;
+  std::vector<T> fqn_, fmn_, fq_, fk_, fa_, fz_, focus_, phi_, dphi_, gfq_, gfk_;
   std::vector<Input> queries_, memory_;
   std::vector<T> x0_, m0_, qmask_, mask_, cmask_, mmask_, mwmask_, ones_;
   const std::vector<T>* final_ = nullptr;

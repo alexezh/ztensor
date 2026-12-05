@@ -69,11 +69,14 @@ class FocusCrossApple {
     pack(bg.blk, batch);
     std::vector<Bind> in, out{{bg.hidden, bg.hidden_out}, {bg.res.rows, bg.rows_out}};
     for (std::size_t l = 0; l < bg.res.relevance.size(); ++l) out.push_back({bg.res.relevance[l], bg.rel_out[l]});
+    if (bg.res.focus.valid()) out.push_back({bg.res.focus, bg.focus_out});
     bind_inputs(bg.g, bg.blk.in, &in);
     bg.g.g.run(in, out);
     hidden_ = bg.hidden_out;
     rows_ = bg.rows_out;
     rel_ = bg.rel_out;
+    focus_ = bg.res.focus.valid() ? bg.focus_out : Buffer();
+    has_focus_ = bg.res.focus.valid();
     d_rows_ = bg.blk.in[bg.d_rows];
   }
 
@@ -108,6 +111,7 @@ class FocusCrossApple {
   const T* memory_rows(std::size_t b) const { return rows_.data() + b * M * kStream; }
   T* memory_grad(std::size_t b) { return d_rows_.data() + b * M * kStream; }
   const T* relevance(std::size_t b, std::size_t level) const { return rel_.at(level).data() + b * M; }
+  const T* focus(std::size_t b) const { return has_focus_ && mode_ == Mode::kBatch ? focus_.data() + b * M : nullptr; }
 
   std::vector<std::vector<StateGrad>> backward_batch(Weights& w, const std::vector<zf::Tensor<T, Q, kHidden>>& d_readout) {
     if (mode_ == Mode::kStep) throw std::logic_error("FocusCross: no backward_batch() after step_batch()");
@@ -155,7 +159,7 @@ class FocusCrossApple {
     Block blk;
     typename Builder::Result res;
     Node d_hidden, d_rows, hidden, dx;
-    Buffer hidden_out, rows_out, dx_out;
+    Buffer hidden_out, rows_out, dx_out, focus_out;
     std::vector<Buffer> rel_out;
   };
   struct AnyStep {
@@ -197,7 +201,7 @@ class FocusCrossApple {
     BatchGraph& bg = *slot;
     bg.g.declare(w);
     zf::apple::Graph& g = bg.g.g;
-    Builder net(g, bg.g.params, w.layers.size());
+    Builder net(g, bg.g.params, w.layers.size(), w.focus_lambda);
     bg.res = make_block(net, g, cap_b_, &bg.blk);
     bg.hidden = net.hidden(bg.res.final_rows);
     bg.d_hidden = bg.blk.in.add(g, {cap_b_ * kQ, kH});
@@ -208,6 +212,7 @@ class FocusCrossApple {
     bg.rows_out = Buffer(g.elements(bg.res.rows));
     bg.dx_out = Buffer(g.elements(bg.dx));
     for (const Node r : bg.res.relevance) bg.rel_out.emplace_back(g.elements(r));
+    if (bg.res.focus.valid()) bg.focus_out = Buffer(g.elements(bg.res.focus));
     return bg;
   }
 
@@ -220,7 +225,7 @@ class FocusCrossApple {
     StepGraph<HeadSet>& sg = *made;
     sg.g.declare(w);
     zf::apple::Graph& g = sg.g.g;
-    Builder net(g, sg.g.params, w.layers.size());
+    Builder net(g, sg.g.params, w.layers.size(), w.focus_lambda);
     const typename Builder::Result res = make_block(net, g, cap_b_, &sg.blk);
     sg.heads.declare(g, heads);
     LowResHeadsGraph hg{g, sg.heads, sg.blk.in, sg.out, cap_b_, kQ, kM, net.hidden(res.final_rows), res.rows};
@@ -275,7 +280,8 @@ class FocusCrossApple {
   // queries_, its workspace rows ml_[b] from b * M of rows_.
   std::vector<std::size_t> qo_{0}, ml_;
   std::vector<Input> queries_;
-  Buffer hidden_, rows_, d_rows_;
+  Buffer hidden_, rows_, d_rows_, focus_;
+  bool has_focus_ = false;
   std::vector<Buffer> rel_;
 };
 
