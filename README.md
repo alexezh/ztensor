@@ -4,6 +4,8 @@ For my prototypes, I needed a C++ tensor library for both training and inference
 My prototype models are small (millions of params) so there is no need in GPU. Correction, 
 as CPU training time increased to 30 min on M2, I added support for Apple GPU which improved speed 
 by 2x-3x especially for RL. Neural engine is not that useful for training, so I am not using it.
+The same training graphs also run on CUDA (optional), and on the CPU itself -- one implementation,
+three backends, no device falling back to another.
 
 I looked at top projects with similar code and they were too big; and I did the common thing nowadays - vibe-coded 
 a small C++20 tensor and transformer library. ZTenzor is fixed-size tensors, hand-written
@@ -70,4 +72,5 @@ for (m...) { symbol.backward(ids[m], row(d_memory, m)); position.backward(m, row
 - [LowResCross](docs/lowrescross.md): a cross transformer over wide, sparse rows
 - [FocusCross](docs/focuscross.md): LowResCross with a workspace refined at every level, focused by relevance
 - [Apple GPU](docs/apple_gpu.md): training graphs on Metal (MPSGraph)
+- [CUDA](docs/cuda.md): the same training graphs on CUDA
 - [Reinforcement learning](docs/rl.md): RLTrainer, policy-gradient rounds

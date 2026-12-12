@@ -74,6 +74,12 @@ using Shape = std::vector<int>;
 
 class Graph {
  public:
+  // The backend-neutral API (graph/nn.h, graph/params.h, graph/lowrescross.h)
+  // names these through Graph.
+  using Node = zf::apple::Node;
+  using Buffer = zf::apple::Buffer;
+  using Shape = zf::apple::Shape;
+
   Graph();
   ~Graph();
   Graph(Graph&&) noexcept;

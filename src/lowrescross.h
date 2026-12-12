@@ -22,16 +22,17 @@
 // ids, what its state gradient looks like to the caller -- is the Layout's.
 //
 // This class is a facade: it holds the weights, and an implementation runs
-// them -- lowrescross_cpu.h, or apple/lowrescross_apple.h on the GPU
-// (lowres_device_for says which: by default the GPU takes the big batches
-// when it is on). The weights stay here, so saving, loading and the
-// optimizer see one model whatever ran it; an implementation keeps only its
-// activations and its cache, and adds into the weights' gradients.
+// them -- the hand-written CPU path (cpu/lowrescross_cpu.h) for ordinary
+// CPU batches, and the graph implementation (graph/lowrescross_impl.h)
+// instantiated on the CPU graph, on zf::apple's or on zf::cuda's for the
+// whole step. The graph implementations are the same code on every device;
+// none falls back to another. The weights stay here, so saving, loading and
+// the optimizer see one model whatever ran it; an implementation keeps only
+// its activations and its cache, and adds into the weights' gradients.
 //
 // Batches: forward_batch() runs many passes at once -- different examples,
 // each with its own queries and memory; passes never see each other. A pass
-// is indexed by its place in the batch, `b`; forward() is a batch of one
-// (always on the CPU).
+// is indexed by its place in the batch, `b`; forward() is a batch of one.
 //
 // The memories' cache: many passes over the same few memories read memories
 // the implementation keeps. A memory row's cross K and V depend on that row
@@ -64,6 +65,7 @@
 // memory row, (A · readout) · (B · memory row). Order-free.
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <memory>
 #include <stdexcept>
@@ -72,13 +74,18 @@
 #include <vector>
 
 #include "layers.h"
-#include "lowrescross_cpu.h"
+#include "cpu/graph.h"
+#include "cpu/lowrescross_cpu.h"
+#include "graph/lowrescross_impl.h"
 #include "lowrescross_layout.h"
 #include "tensor.h"
 #include "thread_pool.h"
 
 #if defined(ZTENSOR_APPLE_GPU)
 #include "apple/lowrescross_apple.h"
+#endif
+#if defined(ZTENSOR_CUDA)
+#include "cuda/lowrescross_cuda.h"
 #endif
 
 namespace zf {
@@ -125,10 +132,15 @@ class LowResCross {
   }
 
   // One pass: the query tokens over the memory tokens. Returns the readouts
-  // (the raw final hidden state of each query row).
+  // (the raw final hidden state of each query row). Runs where the device
+  // says: the CPU's hand-written path, or the graph on the picked device.
   const Hidden& forward(const std::vector<Input>& queries, const std::vector<Input>& memory) {
-    on_ = Device::kCpu;
-    cpu_.forward_batch(w_, {Pass{&queries, &memory}});
+    pick(1);
+    if (on_ == Device::kCpu) {
+      cpu_.forward_batch(w_, {Pass{&queries, &memory}});
+    } else {
+      each([&](auto& e) { e.forward_batch(w_, {Pass{&queries, &memory}}); });
+    }
     readout0_ = readout_of(0);
     return readout0_;
   }
@@ -230,46 +242,75 @@ class LowResCross {
     return std::move(backward_batch(d)[0]);
   }
 
-  // --- a whole step on the GPU ---
+  // --- a whole step on a device ---
   //
   // step_batch() runs forward, the model's heads and their loss, and every
-  // gradient in one GPU run: no readouts come back, no backward_batch(). The
-  // heads are the model's, built from graph ops (apple/lowrescross_graph.h):
+  // gradient in one run on the picked device: no readouts come back, no
+  // backward_batch(). The graph implementation is the same code on the CPU
+  // graph, on zf::apple's and on zf::cuda's; a device is never simulated by
+  // another. The heads are the model's, built from that backend's graph ops
+  // (graph/lowrescross.h):
   //
   //   template <typename Visit> void visit_layers(Visit&&);  // the heads' layers
   //   struct Nodes;  // what build() keeps of the graph
-  //   apple::Node build(LowResHeadsGraph&, Nodes*);
+  //   Graph::Node build(HeadsGraph&, Nodes*);
   //        // the heads on hg.hidden and hg.rows, taking their parameters
   //        // with hg.params.next(), their inputs with hg.in.add() and their
   //        // results with hg.out.add(); returns the loss, summed over passes
-  //   void fill(const Nodes&, LowResGraphInputs&);
+  //   void fill(const Nodes&, GraphInputs&);
   //        // this batch's inputs, over zeros (a padded pass stays zero and
   //        // must add nothing)
-  //   void read(const Nodes&, const LowResGraphOutputs&);  // after the run
+  //   void read(const Nodes&, GraphOutputs&);  // after the run
   //
   // The stack's gradients add into its weights', the heads' into theirs.
-  // On the CPU, a model does the same with forward_batch(), its heads and
-  // backward_batch().
+  // A model whose heads are written for another device does not build
+  // here: the graph types differ.
 
-  // Whether step_batch() takes a batch of n passes: where forward_batch()
-  // would run it, the GPU.
+  // The device step_batch() uses for a batch of n: where forward_batch()
+  // would run it.
+  Device steps_on_device(std::size_t n) const {
+    if constexpr (!std::is_same_v<T, float>) return Device::kCpu;
+    return device_ != Device::kAuto ? device_ : lowres_device_for(n);
+  }
+  // Whether that is a GPU.
   bool steps_on_gpu(std::size_t n) const {
-    return kGpu && (device_ != Device::kAuto ? device_ == Device::kApple : lowres_device_for(n) == Device::kApple);
+    const Device d = steps_on_device(n);
+    return d == Device::kApple || d == Device::kCuda;
   }
   template <typename HeadSet>
   void step_batch(const std::vector<Pass>& batch, HeadSet& heads) {
+    if constexpr (std::is_same_v<T, float>) {
+      pick(batch.size());
+      switch (on_) {
+        case Device::kCpu:
+          if constexpr (zf::graph::HeadSetFor<HeadSet, zf::cpu::Graph>) {
+            cpu_step_.get().step_batch(w_, batch, heads);
+            return;
+          }
+          break;
 #if defined(ZTENSOR_APPLE_GPU)
-    if constexpr (kGpu) {
-      if (steps_on_gpu(batch.size())) {
-        on_ = Device::kApple;
-        gpu_.get().step_batch(w_, batch, heads);
-        return;
+        case Device::kApple:
+          if constexpr (zf::graph::HeadSetFor<HeadSet, zf::apple::Graph>) {
+            gpu_.get().step_batch(w_, batch, heads);
+            return;
+          }
+          break;
+#endif
+#if defined(ZTENSOR_CUDA)
+        case Device::kCuda:
+          if constexpr (zf::graph::HeadSetFor<HeadSet, zf::cuda::Graph>) {
+            cuda_.get().step_batch(w_, batch, heads);
+            return;
+          }
+          break;
+#endif
+        default:
+          break;
       }
     }
-#endif
     (void)batch;
     (void)heads;
-    throw std::logic_error("LowResCross: step_batch() runs on the GPU only");
+    throw std::logic_error("LowResCross: no graph step on this device for these heads");
   }
 
   // The layers, to read or change: the weights count as changed (an
@@ -296,28 +337,63 @@ class LowResCross {
 
  private:
   using Cpu = LowResCrossCpu<T, Layout, Q, M, Heads, HeadDim, Ffn>;
+  static constexpr bool kFloat = std::is_same_v<T, float>;
 #if defined(ZTENSOR_APPLE_GPU)
-  static constexpr bool kGpu = std::is_same_v<T, float>;
+  static constexpr bool kApple = kFloat;
 #else
-  static constexpr bool kGpu = false;
+  static constexpr bool kApple = false;
+#endif
+#if defined(ZTENSOR_CUDA)
+  static constexpr bool kCuda = kFloat;
+#else
+  static constexpr bool kCuda = false;
 #endif
 
   const T* hidden_row(std::size_t b, std::size_t i) const {
     return each([&](const auto& e) { return e.hidden_row(b, i); });
   }
 
-  // The device for a batch of n. The GPU runs float models only.
+  // The device for a batch of n. A graph runs float models only, and a
+  // requested device must be built and present: never another one instead.
   void pick(std::size_t n) {
-    if (device_ == Device::kApple && !kGpu) throw std::logic_error("LowResCross: no GPU for this model");
-    on_ = !kGpu ? Device::kCpu : device_ != Device::kAuto ? device_ : lowres_device_for(n);
+    if (device_ == Device::kApple) {
+#if defined(ZTENSOR_APPLE_GPU)
+      if constexpr (!kApple) throw std::logic_error("LowResCross: no Apple GPU for this model");
+      if (!zf::apple::available()) throw std::logic_error("LowResCross: no Apple GPU device");
+      on_ = Device::kApple;
+      return;
+#else
+      throw std::logic_error("LowResCross: no Apple GPU in this build");
+#endif
+    }
+    if (device_ == Device::kCuda) {
+#if defined(ZTENSOR_CUDA)
+      if constexpr (!kCuda) throw std::logic_error("LowResCross: no CUDA for this model");
+      if (!zf::cuda::available()) throw std::logic_error("LowResCross: no CUDA device");
+      on_ = Device::kCuda;
+      return;
+#else
+      throw std::logic_error("LowResCross: no CUDA in this build");
+#endif
+    }
+    if (device_ == Device::kCpu) {
+      on_ = Device::kCpu;
+      return;
+    }
+    on_ = kFloat ? lowres_device_for(n) : Device::kCpu;
   }
 
   // f on the implementation the last batch ran on.
   template <typename F>
   decltype(auto) each(F&& f) {
 #if defined(ZTENSOR_APPLE_GPU)
-    if constexpr (kGpu) {
+    if constexpr (kApple) {
       if (on_ == Device::kApple) return f(gpu_.get());
+    }
+#endif
+#if defined(ZTENSOR_CUDA)
+    if constexpr (kCuda) {
+      if (on_ == Device::kCuda) return f(cuda_.get());
     }
 #endif
     return f(cpu_);
@@ -325,8 +401,13 @@ class LowResCross {
   template <typename F>
   decltype(auto) each(F&& f) const {
 #if defined(ZTENSOR_APPLE_GPU)
-    if constexpr (kGpu) {
+    if constexpr (kApple) {
       if (on_ == Device::kApple) return f(gpu_.get());
+    }
+#endif
+#if defined(ZTENSOR_CUDA)
+    if constexpr (kCuda) {
+      if (on_ == Device::kCuda) return f(cuda_.get());
     }
 #endif
     return f(cpu_);
@@ -336,9 +417,17 @@ class LowResCross {
   Device device_ = Device::kAuto;
   Device on_ = Device::kCpu;
   Cpu cpu_;
+  // The CPU's graph implementation, for step_batch(): the same code the
+  // GPUs run.
+  using CpuStep = zf::graph::LowResCrossGraphImpl<zf::cpu::Graph, T, Layout, Q, M, Heads, HeadDim, Ffn>;
+  LowResGpuSlot<CpuStep> cpu_step_;
 #if defined(ZTENSOR_APPLE_GPU)
   using Gpu = LowResCrossApple<T, Layout, Q, M, Heads, HeadDim, Ffn>;
   LowResGpuSlot<Gpu> gpu_;
+#endif
+#if defined(ZTENSOR_CUDA)
+  using Cuda = LowResCrossCuda<T, Layout, Q, M, Heads, HeadDim, Ffn>;
+  LowResGpuSlot<Cuda> cuda_;
 #endif
   Hidden readout0_{};
 };

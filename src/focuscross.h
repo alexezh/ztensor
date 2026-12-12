@@ -46,10 +46,12 @@
 // The workspace rows depend on the pass's queries, so there is no memories'
 // cache (LowResCross::set_memories).
 //
-// Where it runs, as LowResCross: on the CPU (focuscross_cpu.h) or on the GPU
-// (apple/focuscross_apple.h), picked per batch by set_device() (kAuto: the
-// big batches go to the GPU when it is on); step_batch() runs a whole step,
-// the model's heads included, in one GPU run.
+// Where it runs, as LowResCross: the hand-written CPU path
+// (cpu/focuscross_cpu.h) for ordinary CPU batches, and the graph
+// implementation (graph/focuscross_impl.h) on the CPU graph, on the Apple
+// GPU or on CUDA for a whole step, picked per batch by set_device()
+// (kAuto: the big batches go to the GPU when it is on). One implementation,
+// several devices; no fallback between them.
 
 #include <array>
 #include <cstddef>
@@ -58,7 +60,9 @@
 #include <utility>
 #include <vector>
 
-#include "focuscross_cpu.h"
+#include "cpu/focuscross_cpu.h"
+#include "cpu/graph.h"
+#include "graph/focuscross_impl.h"
 #include "layers.h"
 #include "lowrescross_layout.h"
 #include "tensor.h"
@@ -66,6 +70,9 @@
 
 #if defined(ZTENSOR_APPLE_GPU)
 #include "apple/focuscross_apple.h"
+#endif
+#if defined(ZTENSOR_CUDA)
+#include "cuda/focuscross_cuda.h"
 #endif
 
 namespace zf {
@@ -114,11 +121,15 @@ class FocusCross {
     each([&](auto& e) { e.forward_batch(w_, batch); });
   }
 
-  // One pass (on the CPU). Returns the readouts (the raw final state of
-  // each query row).
+  // One pass: each pass's queries over its workspace. Runs where the device
+  // says: the CPU's hand-written path, or the graph on the picked device.
   const Hidden& forward(const std::vector<Input>& queries, const std::vector<Input>& workspace) {
-    on_ = Device::kCpu;
-    cpu_.forward_batch(w_, {Pass{&queries, &workspace}});
+    pick(1);
+    if (on_ == Device::kCpu) {
+      cpu_.forward_batch(w_, {Pass{&queries, &workspace}});
+    } else {
+      each([&](auto& e) { e.forward_batch(w_, {Pass{&queries, &workspace}}); });
+    }
     readout0_ = readout_of(0);
     return readout0_;
   }
@@ -192,29 +203,55 @@ class FocusCross {
     return std::move(backward_batch({d_readout})[0]);
   }
 
-  // --- a whole step on the GPU ---
+  // --- a whole step on a device ---
   //
   // As LowResCross::step_batch: forward, the model's heads (their concept is
-  // in lowrescross.h) and every gradient in one GPU run. The heads build on
-  // the readouts and on the workspace rows after the last level.
+  // in lowrescross.h) and every gradient in one run, on the picked device.
+  // The graph implementation is the same code on the CPU graph, on
+  // zf::apple's and on zf::cuda's; no device is simulated by another.
 
+  Device steps_on_device(std::size_t n) const {
+    if constexpr (!std::is_same_v<T, float>) return Device::kCpu;
+    return device_ != Device::kAuto ? device_ : lowres_device_for(n);
+  }
   bool steps_on_gpu(std::size_t n) const {
-    return kGpu && (device_ != Device::kAuto ? device_ == Device::kApple : lowres_device_for(n) == Device::kApple);
+    const Device d = steps_on_device(n);
+    return d == Device::kApple || d == Device::kCuda;
   }
   template <typename HeadSet>
   void step_batch(const std::vector<Pass>& batch, HeadSet& heads) {
+    if constexpr (std::is_same_v<T, float>) {
+      pick(batch.size());
+      switch (on_) {
+        case Device::kCpu:
+          if constexpr (zf::graph::HeadSetFor<HeadSet, zf::cpu::Graph>) {
+            cpu_step_.get().step_batch(w_, batch, heads);
+            return;
+          }
+          break;
 #if defined(ZTENSOR_APPLE_GPU)
-    if constexpr (kGpu) {
-      if (steps_on_gpu(batch.size())) {
-        on_ = Device::kApple;
-        gpu_.get().step_batch(w_, batch, heads);
-        return;
+        case Device::kApple:
+          if constexpr (zf::graph::HeadSetFor<HeadSet, zf::apple::Graph>) {
+            gpu_.get().step_batch(w_, batch, heads);
+            return;
+          }
+          break;
+#endif
+#if defined(ZTENSOR_CUDA)
+        case Device::kCuda:
+          if constexpr (zf::graph::HeadSetFor<HeadSet, zf::cuda::Graph>) {
+            cuda_.get().step_batch(w_, batch, heads);
+            return;
+          }
+          break;
+#endif
+        default:
+          break;
       }
     }
-#endif
     (void)batch;
     (void)heads;
-    throw std::logic_error("FocusCross: step_batch() runs on the GPU only");
+    throw std::logic_error("FocusCross: no graph step on this device for these heads");
   }
 
   // The layers, to read or change (LowResCross's order, then each level's
@@ -240,26 +277,61 @@ class FocusCross {
 
  private:
   using Cpu = FocusCrossCpu<T, Layout, Q, M, Heads, HeadDim, Ffn>;
+  static constexpr bool kFloat = std::is_same_v<T, float>;
 #if defined(ZTENSOR_APPLE_GPU)
-  static constexpr bool kGpu = std::is_same_v<T, float>;
+  static constexpr bool kApple = kFloat;
 #else
-  static constexpr bool kGpu = false;
+  static constexpr bool kApple = false;
+#endif
+#if defined(ZTENSOR_CUDA)
+  static constexpr bool kCuda = kFloat;
+#else
+  static constexpr bool kCuda = false;
 #endif
 
   const T* hidden_row(std::size_t b, std::size_t i) const {
     return each([&](const auto& e) { return e.hidden_row(b, i); });
   }
-  // The device for a batch of n. The GPU runs float models only.
+  // The device for a batch of n. A graph runs float models only, and a
+  // requested device must be built and present: never another one instead.
   void pick(std::size_t n) {
-    if (device_ == Device::kApple && !kGpu) throw std::logic_error("FocusCross: no GPU for this model");
-    on_ = !kGpu ? Device::kCpu : device_ != Device::kAuto ? device_ : lowres_device_for(n);
+    if (device_ == Device::kApple) {
+#if defined(ZTENSOR_APPLE_GPU)
+      if constexpr (!kApple) throw std::logic_error("FocusCross: no Apple GPU for this model");
+      if (!zf::apple::available()) throw std::logic_error("FocusCross: no Apple GPU device");
+      on_ = Device::kApple;
+      return;
+#else
+      throw std::logic_error("FocusCross: no Apple GPU in this build");
+#endif
+    }
+    if (device_ == Device::kCuda) {
+#if defined(ZTENSOR_CUDA)
+      if constexpr (!kCuda) throw std::logic_error("FocusCross: no CUDA for this model");
+      if (!zf::cuda::available()) throw std::logic_error("FocusCross: no CUDA device");
+      on_ = Device::kCuda;
+      return;
+#else
+      throw std::logic_error("FocusCross: no CUDA in this build");
+#endif
+    }
+    if (device_ == Device::kCpu) {
+      on_ = Device::kCpu;
+      return;
+    }
+    on_ = kFloat ? lowres_device_for(n) : Device::kCpu;
   }
   // f on the implementation the last batch ran on.
   template <typename F>
   decltype(auto) each(F&& f) {
 #if defined(ZTENSOR_APPLE_GPU)
-    if constexpr (kGpu) {
+    if constexpr (kApple) {
       if (on_ == Device::kApple) return f(gpu_.get());
+    }
+#endif
+#if defined(ZTENSOR_CUDA)
+    if constexpr (kCuda) {
+      if (on_ == Device::kCuda) return f(cuda_.get());
     }
 #endif
     return f(cpu_);
@@ -267,8 +339,13 @@ class FocusCross {
   template <typename F>
   decltype(auto) each(F&& f) const {
 #if defined(ZTENSOR_APPLE_GPU)
-    if constexpr (kGpu) {
+    if constexpr (kApple) {
       if (on_ == Device::kApple) return f(gpu_.get());
+    }
+#endif
+#if defined(ZTENSOR_CUDA)
+    if constexpr (kCuda) {
+      if (on_ == Device::kCuda) return f(cuda_.get());
     }
 #endif
     return f(cpu_);
@@ -278,9 +355,17 @@ class FocusCross {
   Device device_ = Device::kAuto;
   Device on_ = Device::kCpu;
   Cpu cpu_;
+  // The CPU's graph implementation, for step_batch(): the same code the
+  // GPUs run.
+  using CpuStep = zf::graph::FocusCrossGraphImpl<zf::cpu::Graph, T, Layout, Q, M, Heads, HeadDim, Ffn>;
+  LowResGpuSlot<CpuStep> cpu_step_;
 #if defined(ZTENSOR_APPLE_GPU)
   using Gpu = FocusCrossApple<T, Layout, Q, M, Heads, HeadDim, Ffn>;
   LowResGpuSlot<Gpu> gpu_;
+#endif
+#if defined(ZTENSOR_CUDA)
+  using Cuda = FocusCrossCuda<T, Layout, Q, M, Heads, HeadDim, Ffn>;
+  LowResGpuSlot<Cuda> cuda_;
 #endif
   Hidden readout0_{};
 };

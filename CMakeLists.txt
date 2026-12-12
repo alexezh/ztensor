@@ -37,6 +37,7 @@ add_library(ztensor
   src/loss.cpp
   src/blas.cpp
   src/thread_pool.cpp
+  src/cpu/graph.cpp
 )
 target_include_directories(ztensor PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
@@ -61,6 +62,20 @@ if(ZTENSOR_NATIVE)
   elseif(MSVC)
     target_compile_options(ztensor PUBLIC /arch:AVX2)
   endif()
+endif()
+
+# zf::cuda (src/cuda/): the same training graphs on CUDA. Optional; a build
+# with the CUDA toolkit (found by CMake's CUDAToolkit module) and
+# -DZTENSOR_CUDA=ON gets it. No vcpkg port is needed: CUDA ships its own
+# runtime and the graph uses only cudart.
+option(ZTENSOR_CUDA "Build zf::cuda, training graphs on CUDA" OFF)
+if(ZTENSOR_CUDA)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  add_library(ztensor_cuda src/cuda/graph.cu)
+  set_target_properties(ztensor_cuda PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+  target_compile_definitions(ztensor_cuda PUBLIC ZTENSOR_CUDA)
+  target_link_libraries(ztensor_cuda PUBLIC ztensor CUDA::cudart)
 endif()
 
 # zf::apple (src/apple/): training graphs on the GPU, on MPSGraph. Apple only;
@@ -105,6 +120,7 @@ if(ZTENSOR_BUILD_TESTS)
     tests/replicas_test.cpp
     tests/lowrescross_test.cpp
     tests/focuscross_test.cpp
+    tests/cpu_graph_test.cpp
     tests/rl_trainer_test.cpp
   )
   target_include_directories(ztensor_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -112,6 +128,10 @@ if(ZTENSOR_BUILD_TESTS)
   if(ZTENSOR_APPLE_GPU)
     target_sources(ztensor_tests PRIVATE tests/apple_graph_test.cpp)
     target_link_libraries(ztensor_tests PRIVATE ztensor_apple)
+  endif()
+  if(ZTENSOR_CUDA)
+    target_sources(ztensor_tests PRIVATE tests/cuda_graph_test.cpp)
+    target_link_libraries(ztensor_tests PRIVATE ztensor_cuda)
   endif()
 
   include(GoogleTest)
@@ -127,9 +147,15 @@ endif()
 add_executable(ztensor_bench benchmarks/tensor_bench.cpp)
 target_link_libraries(ztensor_bench PRIVATE ztensor)
 
-# LowResCross at a policy's size: timings and CPU / GPU load per way of stepping.
-add_executable(lowrescross_bench benchmarks/lowrescross_bench.cpp)
-target_link_libraries(lowrescross_bench PRIVATE ztensor)
-if(ZTENSOR_APPLE_GPU)
-  target_link_libraries(lowrescross_bench PRIVATE ztensor_apple)
+# LowResCross at a policy's size: timings and CPU / GPU load per way of
+# stepping. macOS only (libproc and ioreg), and it times the Apple graphs.
+if(APPLE AND ZTENSOR_APPLE_GPU)
+  add_executable(lowrescross_bench benchmarks/lowrescross_bench.cpp)
+  target_link_libraries(lowrescross_bench PRIVATE ztensor)
+  if(ZTENSOR_APPLE_GPU)
+    target_link_libraries(lowrescross_bench PRIVATE ztensor_apple)
+  endif()
+  if(ZTENSOR_CUDA)
+    target_link_libraries(lowrescross_bench PRIVATE ztensor_cuda)
+  endif()
 endif()

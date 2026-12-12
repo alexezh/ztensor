@@ -5,6 +5,10 @@ Built with `-DZTENSOR_APPLE_GPU=ON`, the default on Apple. The target is
 `ztensor_apple`, and it defines `ZTENSOR_APPLE_GPU` for whatever links it.
 CPU-only builds don't change.
 
+The builders and the whole-step machinery are backend-neutral (`graph/`);
+`zf::cpu::Graph` and `zf::cuda::Graph` (see [CUDA](cuda.md)) provide the same
+op API, so the same model code and heads run on all three devices.
+
 The CPU library runs a model one layer at a time, with hand-written backward
 passes. On the GPU a whole training step (forward, loss, gradients, and
 optionally the update) is one graph. It's built once from the ops in

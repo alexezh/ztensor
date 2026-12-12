@@ -18,6 +18,8 @@ Besides `-DZTENSOR_BUILD_TESTS=OFF` (no GTest):
   or backward pass. `zf::all_finite(t)` is available for your own checks.
 - `-DZTENSOR_APPLE_GPU=ON` (the default on Apple) builds `ztensor_apple`, the
   GPU graphs; see [Apple GPU](apple_gpu.md).
+- `-DZTENSOR_CUDA=ON` builds `ztensor_cuda`, the same graphs on CUDA (needs
+  the CUDA toolkit); see [CUDA](cuda.md).
 
 ## Threads
 

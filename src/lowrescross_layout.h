@@ -2,8 +2,8 @@
 
 // What every LowResCross implementation shares (lowrescross.h is the
 // facade): the Layout contract, a pass's inputs, the weights and where a
-// batch runs. The implementations (lowrescross_cpu.h, and on the GPU
-// apple/lowrescross_apple.h) hold only their activations and caches; the
+// batch runs. The implementations (cpu/lowrescross_cpu.h, and on the GPU
+// apple/lowrescross_apple.h and cuda/lowrescross_cuda.h) hold only their activations and caches; the
 // weights are the facade's, so saving, loading and the optimizer see one
 // model whatever ran it.
 //
@@ -70,21 +70,54 @@ struct LowResPass {
 
 // --- where a batch runs ------------------------------------------------------
 //
+// Every device implements the whole model: the same forward, backward,
+// memories' cache and whole step, through a backend graph (zf::apple,
+// zf::cpu, zf::cuda). There is no fallback from one implementation to
+// another: a batch runs on the device it was picked for, and a device that
+// is asked for but not built (or not present) throws.
+//
 // A GPU run has a fixed cost of a few milliseconds, whatever its size, so
 // the GPU pays only for big batches: with the GPU on, a batch of
-// kLowResGpuMinPasses passes or more runs there, and anything smaller stays
-// on the CPU.
+// kLowResGpuMinPasses passes or more runs there, and anything smaller runs
+// on the CPU -- with the same graph code, so the two paths are the same
+// implementation on different devices, not one falling back to the other.
 
 enum class LowResDevice {
   kAuto,  // by batch size (lowres_device_for)
   kCpu,
   kApple,
+  kCuda,
 };
 
-// On a build with ztensor's GPU target: ZTENSOR_LOWRES_GPU_ENV from the
+// The compiled, available GPU devices report themselves; the layout only
+// knows their names.
+#if defined(ZTENSOR_APPLE_GPU)
+namespace apple {
+bool available();
+}
+#endif
+#if defined(ZTENSOR_CUDA)
+namespace cuda {
+bool available();
+}
+#endif
+
+// The GPU this build runs on: CUDA when it is there, else Apple, else none
+// (kCpu).
+inline LowResDevice lowres_gpu_device() {
+#if defined(ZTENSOR_CUDA)
+  if (zf::cuda::available()) return LowResDevice::kCuda;
+#endif
+#if defined(ZTENSOR_APPLE_GPU)
+  if (zf::apple::available()) return LowResDevice::kApple;
+#endif
+  return LowResDevice::kCpu;
+}
+
+// On a build with a GPU target: ZTENSOR_LOWRES_GPU_ENV from the
 // environment (1 on, 0 off), else ZTENSOR_LOWRES_GPU_DEFAULT.
 inline bool lowres_gpu_enabled() {
-#if defined(ZTENSOR_APPLE_GPU)
+#if defined(ZTENSOR_APPLE_GPU) || defined(ZTENSOR_CUDA)
   static const bool on = [] {
     const char* env = std::getenv(ZTENSOR_LOWRES_GPU_ENV);
     if (env == nullptr || *env == '\0') return ZTENSOR_LOWRES_GPU_DEFAULT != 0;
@@ -102,8 +135,8 @@ inline constexpr std::size_t kLowResGpuMinPasses = 64;
 inline constexpr std::size_t kLowResGpuBatch = 256;
 
 inline LowResDevice lowres_device_for(std::size_t passes) {
-  return lowres_gpu_enabled() && passes >= kLowResGpuMinPasses ? LowResDevice::kApple
-                                                                : LowResDevice::kCpu;
+  if (!lowres_gpu_enabled() || passes < kLowResGpuMinPasses) return LowResDevice::kCpu;
+  return lowres_gpu_device();
 }
 
 // A facade's GPU implementation, made on first use. A copy of the model
