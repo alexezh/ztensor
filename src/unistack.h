@@ -25,7 +25,8 @@
 // read the fixed part whole.
 //
 // This is the model: its weights. It runs as a backend graph
-// (graph/unistack_run.h), the same code on every device.
+// (graph/unistack_run.h), the same code on every device; a decision or a few
+// on the CPU, forward only, by cpu/unistack_cpu.h.
 
 #include <array>
 #include <cstddef>
@@ -131,6 +132,11 @@ class UniStack {
       visit(l.f2);
     }
   }
+  // The weights, to read (cpu/unistack_cpu.h).
+  const std::vector<Layer>& layers() const { return layers_; }
+  const auto& id_tables() const { return ids_; }
+  const auto& embed() const { return embed_; }
+
   void zero_grad() {
     visit_layers([](auto& l) { l.zero_grad(); });
   }

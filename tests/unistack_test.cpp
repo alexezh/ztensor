@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "cpu/graph.h"
+#include "cpu/unistack_cpu.h"
 #include "graph/unistack_run.h"
 #include "replicas.h"
 #include "unistack.h"
@@ -140,6 +141,21 @@ TYPED_TEST(UniStack, AJobAloneIsTheJobBesideAnother) {
     near(both.memory_rows(p), b.memory_rows(p), s.mem[p].size() * kS, "memory");
     for (std::size_t i = 0; i < s.a[p].size(); ++i) near(both.readout(0, p, i), a.readout(0, p, i), kH, "a");
     for (std::size_t i = 0; i < s.b[p].size(); ++i) near(both.readout(1, p, i), b.readout(0, p, i), kH, "b");
+  }
+}
+
+// The CPU's own forward is the graph's.
+TYPED_TEST(UniStack, TheCpuForwardIsTheGraphs) {
+  using Rig = RigOf<TypeParam>;
+  Rig s;
+  CpuOf<TypeParam> graph;
+  zf::UniStackCpu<TypeParam> cpu;
+  graph.forward_batch(s.stack, kBoth, s.passes(true, true));
+  cpu.forward_batch(s.stack, s.passes(true, true));
+  for (std::size_t p = 0; p < 3; ++p) {
+    near(cpu.memory_rows(p), graph.memory_rows(p), s.mem[p].size() * kS, "memory");
+    for (std::size_t i = 0; i < s.a[p].size(); ++i) near(cpu.readout(0, p, i), graph.readout(0, p, i), kH, "a");
+    for (std::size_t i = 0; i < s.b[p].size(); ++i) near(cpu.readout(1, p, i), graph.readout(1, p, i), kH, "b");
   }
 }
 
