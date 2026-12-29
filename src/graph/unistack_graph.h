@@ -15,16 +15,16 @@
 namespace zf {
 namespace graph {
 
-template <typename Graph, typename T, typename Layout, std::size_t Heads, std::size_t HD>
-class UniStackGraph : public LowResCrossGraph<Graph, T, Layout, Heads, HD> {
-  using Base = LowResCrossGraph<Graph, T, Layout, Heads, HD>;
+// The levels over rows of RowLayout.
+template <typename Graph, typename T, typename RowLayout, std::size_t Heads, std::size_t HD>
+class UniLevels : LowResCrossGraph<Graph, T, RowLayout, Heads, HD> {
+  using Base = LowResCrossGraph<Graph, T, RowLayout, Heads, HD>;
 
  public:
-  using Node = typename Base::Node;
-  using Rows = typename Base::Rows;
+  using Node = typename Graph::Node;
 
-  // The weights, taken from `params` in UniStack's visit order.
-  UniStackGraph(Graph& g, GraphParams<Graph>& params, std::size_t levels) : Base(g, params, 0, false) {
+  UniLevels(Graph& g, GraphParams<Graph>& params, std::size_t levels)
+      : Base(g, params, 0, false, false) {
     for (std::size_t l = 0; l < levels; ++l) {
       Level w;
       for (auto* n : {&w.n1, &w.n2}) *n = {params.next(), params.next()};
@@ -32,26 +32,21 @@ class UniStackGraph : public LowResCrossGraph<Graph, T, Layout, Heads, HD> {
       for (auto* p : {&w.o, &w.f1, &w.f2}) *p = {params.next(), params.next()};
       levels_.push_back(w);
     }
-    if (!params.all_taken()) throw std::logic_error("UniStackGraph: parameters left over");
   }
 
-  // The levels over `batch` passes of n rows each. `bias` is added to the
-  // scores, [batch, 1, n, n] or what broadcasts to it: kNoKey where a row
-  // may not read another. A softer one on a row's column makes every row
-  // read it less. `wmask` [batch * n, kHidden]: where a row may be written.
-  // Returns the final rows, [batch * n, kStream].
-  Node stack(const Rows& rows, Node wmask, Node bias, int batch, int n) {
+  // `mask`: the slots a row has (not valid: all).
+  Node run(Node x, Node mask, Node wmask, Node bias, int batch, int n) {
     Graph& g = this->g_;
-    const auto write = [&](Node x, Node u) {
-      return this->add_into(x, {{static_cast<int>(Base::kHiddenOffset), g.mul(u, wmask)}}, Base::kH);
+    const auto ln = [&](Node r, const typename Base::Norm& p) {
+      return mask.valid() ? masked_layer_norm(g, r, mask, p.gamma, p.beta) : layer_norm(g, r, p.gamma, p.beta);
     };
-    Node x = rows.rows;
+    const auto write = [&](Node r, Node u) {
+      return this->add_into(r, {{static_cast<int>(Base::kHiddenOffset), g.mul(u, wmask)}}, Base::kH);
+    };
     for (const Level& w : levels_) {
-      const Node xn = masked_layer_norm(g, x, rows.mask, w.n1.gamma, w.n1.beta);
-      const auto qkv = this->apply_fused({&w.q, &w.k, &w.v}, xn);
+      const auto qkv = this->apply_fused({&w.q, &w.k, &w.v}, ln(x, w.n1));
       x = write(x, this->apply(w.o, attention(g, qkv[0], qkv[1], qkv[2], bias, batch, n, n, static_cast<int>(Heads))));
-      const Node xf = masked_layer_norm(g, x, rows.mask, w.n2.gamma, w.n2.beta);
-      x = write(x, this->apply(w.f2, g.relu(this->apply(w.f1, xf))));
+      x = write(x, this->apply(w.f2, g.relu(this->apply(w.f1, ln(x, w.n2)))));
     }
     return x;
   }
@@ -63,6 +58,57 @@ class UniStackGraph : public LowResCrossGraph<Graph, T, Layout, Heads, HD> {
     typename Base::Lin o, f1, f2;
   };
   std::vector<Level> levels_;
+};
+
+template <typename Graph, typename Stack>
+class UniStackGraph : public LowResCrossGraph<Graph, float, typename Stack::Layout, Stack::kHeads, Stack::HD> {
+  using Base = LowResCrossGraph<Graph, float, typename Stack::Layout, Stack::kHeads, Stack::HD>;
+
+ public:
+  using Node = typename Base::Node;
+  using Rows = typename Base::Rows;
+
+  // The weights, taken from `params` in UniStack's visit order.
+  UniStackGraph(Graph& g, GraphParams<Graph>& params, std::size_t levels)
+      : Base(g, params, 0, false), embed_(take_embed(params)), levels_(g, params, levels) {
+    if (!params.all_taken()) throw std::logic_error("UniStackGraph: parameters left over");
+  }
+
+  // The levels over `batch` passes of n rows each. `bias` is added to the
+  // scores, [batch, 1, n, n] or what broadcasts to it: kNoKey where a row
+  // may not read another. A softer one on a row's column makes every row
+  // read it less. `wmask` [batch * n, kHidden]: where a row may be written.
+  // Returns the final rows, [batch * n, kStream]: as they came, but for
+  // their state.
+  Node stack(const Rows& rows, Node wmask, Node bias, int batch, int n) {
+    if constexpr (Stack::kEmbed == 0) {
+      return levels_.run(rows.rows, rows.mask, wmask, bias, batch, n);
+    } else {
+      Graph& g = this->g_;
+      const int fixed = static_cast<int>(Base::kHiddenOffset);
+      const Node facts = g.slice(rows.rows, 1, 0, fixed);
+      const Node xn = masked_layer_norm(g, facts, g.slice(rows.mask, 1, 0, fixed), embed_.n.gamma, embed_.n.beta);
+      const Node x = levels_.run(g.concat({this->apply(embed_.e, xn), this->hidden(rows.rows)}, 1), Node{}, wmask, bias, batch, n);
+      return g.concat({facts, g.slice(x, 1, static_cast<int>(Stack::kEmbed), Base::kH)}, 1);
+    }
+  }
+
+ private:
+  struct Embed {
+    typename Base::Norm n;
+    typename Base::Lin e;
+  };
+  static Embed take_embed(GraphParams<Graph>& params) {
+    if constexpr (Stack::kEmbed == 0) return {};
+    else {
+      Embed e;
+      e.n = {params.next(), params.next()};
+      e.e = {params.next(), params.next()};
+      return e;
+    }
+  }
+  Embed embed_;
+  UniLevels<Graph, float, typename Stack::RowLayout, Stack::kHeads, Stack::HD> levels_;
 };
 
 }  // namespace graph

@@ -40,6 +40,16 @@ typename Graph::Node masked_layer_norm(Graph& g, typename Graph::Node x, typenam
   return g.mul(mask, g.add(g.mul(xhat, gamma), beta));
 }
 
+// The same where every slot is there.
+template <typename Graph>
+typename Graph::Node layer_norm(Graph& g, typename Graph::Node x, typename Graph::Node gamma, typename Graph::Node beta,
+                                double eps = 1e-5) {
+  const auto n = g.constant(static_cast<double>(g.shape(x).back()));
+  const auto xc = g.sub(x, g.div(g.sum(x, {-1}), n));
+  const auto var = g.div(g.sum(g.square(xc), {-1}), n);
+  return g.add(g.mul(g.mul(xc, g.rsqrt(g.add(var, g.constant(eps)))), gamma), beta);
+}
+
 // Scaled dot-product attention, `batch` passes at once: q is the passes'
 // query rows stacked [batch * nq, heads * dim], k and v their key rows
 // [batch * nk, heads * dim]. key_bias [batch, 1, 1, nk] is added to the

@@ -76,18 +76,26 @@ std::vector<Row> rows(std::mt19937& rng, std::size_t n) {
   return out;
 }
 
-using Stack = zf::UniStack<float, SplitLayout, 2, 6, 8>;
-using Cpu = zf::graph::UniStackRun<zf::cpu::Graph, Stack>;
+// Reading the fixed part at every level, and once.
+using Every = zf::UniStack<float, SplitLayout, 2, 6, 8>;
+using Once = zf::UniStack<float, SplitLayout, 2, 6, 8, 5>;
+template <typename Stack>
+class UniStack : public testing::Test {};
+using Stacks = testing::Types<Every, Once>;
+TYPED_TEST_SUITE(UniStack, Stacks);
+template <typename Stack>
+using CpuOf = zf::graph::UniStackRun<zf::cpu::Graph, Stack>;
 using Pass = zf::UniPass<Row>;
 constexpr std::size_t kS = SplitLayout::kWidth, kH = SplitLayout::kState;
 using Hidden = zf::Tensor<float, 3, kH>;
 
 // Three passes, two jobs.
-struct Rig {
+template <typename Stack>
+struct RigOf {
   std::mt19937 rng{7};
   Stack stack{3};
   std::vector<std::vector<Row>> mem, query, a, b;
-  Rig() {
+  RigOf() {
     stack.randomize(rng);
     mem = {rows(rng, 5), rows(rng, 2), rows(rng, 4)};
     query = {rows(rng, 2), rows(rng, 1), {}};
@@ -110,6 +118,7 @@ const zf::UniShape kBoth{5, 2, {3, 3}, 0};
 void near(const float* x, const float* y, std::size_t n, const char* what, float tol = 2e-5f) {
   for (std::size_t k = 0; k < n; ++k) ASSERT_NEAR(x[k], y[k], tol) << what << " at " << k;
 }
+template <typename Stack>
 std::vector<float> grads_of(Stack& m) {
   std::vector<float> g;
   zf::visit_grads(m, [&](auto& t) { g.insert(g.end(), t.data(), t.data() + t.size()); });
@@ -118,7 +127,9 @@ std::vector<float> grads_of(Stack& m) {
 
 // A job run by itself reads and leaves everything as when both run: nobody
 // reads the other's readouts.
-TEST(UniStack, AJobAloneIsTheJobBesideAnother) {
+TYPED_TEST(UniStack, AJobAloneIsTheJobBesideAnother) {
+  using Rig = RigOf<TypeParam>;
+  using Cpu = CpuOf<TypeParam>;
   Rig s;
   Cpu both, a, b;
   both.forward_batch(s.stack, kBoth, s.passes(true, true));
@@ -134,7 +145,9 @@ TEST(UniStack, AJobAloneIsTheJobBesideAnother) {
 
 // Every other row reads every other block: a query row moves the memory, a
 // memory row moves the readouts.
-TEST(UniStack, TheMemoryReadsTheQuery) {
+TYPED_TEST(UniStack, TheMemoryReadsTheQuery) {
+  using Rig = RigOf<TypeParam>;
+  using Cpu = CpuOf<TypeParam>;
   Rig s;
   Cpu run;
   run.forward_batch(s.stack, kBoth, s.passes(true, true));
@@ -152,7 +165,9 @@ TEST(UniStack, TheMemoryReadsTheQuery) {
 }
 
 // More room is only padding.
-TEST(UniStack, PaddingChangesNothing) {
+TYPED_TEST(UniStack, PaddingChangesNothing) {
+  using Rig = RigOf<TypeParam>;
+  using Cpu = CpuOf<TypeParam>;
   Rig s;
   Cpu tight, wide;
   tight.forward_batch(s.stack, kBoth, s.passes(true, true));
@@ -168,6 +183,7 @@ TEST(UniStack, PaddingChangesNothing) {
 struct Loss {
   std::vector<std::vector<Hidden>> d;
   std::vector<float> e;  // the memory's, [pass][5][kS]
+  template <typename Rig>
   explicit Loss(Rig& s) : d(2, std::vector<Hidden>(3)), e(3 * 5 * kS, 0.0f) {
     std::normal_distribution<float> v(0.0f, 1.0f);
     for (std::size_t p = 0; p < 3; ++p) {
@@ -178,7 +194,7 @@ struct Loss {
       for (std::size_t k = 0; k < s.mem[p].size() * kS; ++k) e[p * 5 * kS + k] = v(s.rng);
     }
   }
-  template <typename Run>
+  template <typename Rig, typename Run>
   double of(Rig& s, Run& run) const {
     run.forward_batch(s.stack, kBoth, s.passes(true, true));
     double l = 0.0;
@@ -191,7 +207,7 @@ struct Loss {
     }
     return l;
   }
-  template <typename Run>
+  template <typename Rig, typename Run>
   std::vector<float> grads(Rig& s, Run& run) const {
     s.stack.zero_grad();
     of(s, run);
@@ -203,7 +219,9 @@ struct Loss {
   }
 };
 
-TEST(UniStack, GradientsAreTheLossesFiniteDifferences) {
+TYPED_TEST(UniStack, GradientsAreTheLossesFiniteDifferences) {
+  using Rig = RigOf<TypeParam>;
+  using Cpu = CpuOf<TypeParam>;
   Rig s;
   Cpu run;
   const Loss loss(s);
@@ -265,7 +283,9 @@ struct DotHeads {
   void read(const Nodes&, const zf::graph::GraphOutputs<Graph>&) const {}
 };
 
-TEST(UniStack, AStepGivesTheBackwardsGradients) {
+TYPED_TEST(UniStack, AStepGivesTheBackwardsGradients) {
+  using Rig = RigOf<TypeParam>;
+  using Cpu = CpuOf<TypeParam>;
   Rig s;
   Cpu run;
   const Loss loss(s);
@@ -280,11 +300,13 @@ TEST(UniStack, AStepGivesTheBackwardsGradients) {
 }
 
 #if defined(ZTENSOR_APPLE_GPU)
-TEST(UniStack, TheGpuIsTheCpu) {
+TYPED_TEST(UniStack, TheGpuIsTheCpu) {
+  using Rig = RigOf<TypeParam>;
+  using Cpu = CpuOf<TypeParam>;
   if (!zf::apple::available()) GTEST_SKIP() << "no Metal device";
   Rig s;
   Cpu cpu;
-  zf::graph::UniStackRun<zf::apple::Graph, Stack> gpu;
+  zf::graph::UniStackRun<zf::apple::Graph, TypeParam> gpu;
   const Loss loss(s);
   const std::vector<float> want = loss.grads(s, cpu);
   const std::vector<float> got = loss.grads(s, gpu);

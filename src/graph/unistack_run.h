@@ -50,7 +50,7 @@ class UniStackRun {
   using Node = typename Graph::Node;
   using Buffer = typename Graph::Buffer;
   using Bind = typename Graph::Bind;
-  using Builder = UniStackGraph<Graph, float, Layout, Stack::kHeads, Stack::HD>;
+  using Builder = UniStackGraph<Graph, Stack>;
   static constexpr int kS = static_cast<int>(Layout::kWidth);
   static constexpr int kH = static_cast<int>(Layout::kState);
 

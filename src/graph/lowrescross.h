@@ -140,9 +140,9 @@ class LowResCrossGraph {
 
   // The weights, taken from `params` in LowResCrossWeights' visit order;
   // `last`: no parameters follow (a model that extends LowResCross's
-  // weights takes its own after).
-  LowResCrossGraph(Graph& g, GraphParams<Graph>& params, std::size_t levels, bool last = true) : g_(g) {
-    for (std::size_t t = 0; t < lowres_id_tables<Layout>(); ++t) ids_.push_back(params.next());
+  // weights takes its own after); `ids`: the id tables come first (rows()).
+  LowResCrossGraph(Graph& g, GraphParams<Graph>& params, std::size_t levels, bool last = true, bool ids = true) : g_(g) {
+    for (std::size_t t = 0; ids && t < lowres_id_tables<Layout>(); ++t) ids_.push_back(params.next());
     for (std::size_t l = 0; l < levels; ++l) {
       Layer w;
       for (Norm* n : {&w.n1, &w.n2, &w.nm, &w.n3}) *n = Norm{params.next(), params.next()};

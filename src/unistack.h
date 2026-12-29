@@ -17,11 +17,19 @@
 // memory, the query and the other jobs come out the same whichever jobs a
 // call runs, and a job may be run by itself.
 //
+// With Embed, a row's fixed part (its values and ids) is read once a pass,
+//
+//   e = E LN(fixed)      [Embed]
+//
+// and the levels work on [e | state]; without, every level's projections
+// read the fixed part whole.
+//
 // This is the model: its weights. It runs as a backend graph
 // (graph/unistack_run.h), the same code on every device.
 
 #include <array>
 #include <cstddef>
+#include <type_traits>
 #include <vector>
 
 #include "layers.h"
@@ -57,20 +65,31 @@ struct UniShape {
   }
 };
 
-template <typename T, typename LayoutT, std::size_t Heads, std::size_t HeadDim, std::size_t Ffn>
+// The rows the levels read: [e | state], every slot there.
+template <typename Layout, std::size_t Embed>
+struct UniEmbedded {
+  using Input = typename Layout::Input;
+  static constexpr bool kSplitState = lowres_split_state<Layout>();
+  static constexpr std::size_t kStateOffset = Embed, kState = Layout::kState, kWidth = Embed + kState;
+  static constexpr std::size_t kIds = 1, kIdDim = 1, kIdSlots = 0, kIdTables = 0;
+};
+
+template <typename T, typename LayoutT, std::size_t Heads, std::size_t HeadDim, std::size_t Ffn, std::size_t Embed = 0>
 class UniStack {
  public:
   using Layout = LayoutT;
   using Input = typename Layout::Input;
   static constexpr std::size_t kHeads = Heads, HD = Heads * HeadDim, kFfn = Ffn;
-  static constexpr std::size_t kStream = Layout::kWidth, kState = Layout::kState;
-  using Proj = LowResProj<T, Layout, HD, Heads>;
+  static constexpr std::size_t kState = Layout::kState, kEmbed = Embed;
+  using RowLayout = std::conditional_t<(Embed > 0), UniEmbedded<Layout, Embed>, Layout>;
+  static constexpr std::size_t kRow = RowLayout::kWidth;  // what a level reads
+  using Proj = LowResProj<T, RowLayout, HD, Heads>;
 
   struct Layer {
-    LayerNorm<T, kStream> n1, n2;
+    LayerNorm<T, kRow> n1, n2;
     Proj q, k, v;
     Linear<T, HD, kState> o;
-    Linear<T, kStream, Ffn> f1;
+    Linear<T, kRow, Ffn> f1;
     Linear<T, Ffn, kState> f2;
   };
 
@@ -83,6 +102,7 @@ class UniStack {
       if constexpr (requires { Layout::kIdInit; }) ids_[t].randomize(rng, static_cast<T>(Layout::kIdInit[t]));
       else ids_[t].randomize(rng);
     }
+    if constexpr (Embed > 0) embed_.e.randomize(rng);
     for (Layer& l : layers_) {
       for (auto* p : {&l.q, &l.k, &l.v}) p->randomize(rng);
       l.o.randomize(rng);
@@ -98,6 +118,10 @@ class UniStack {
   template <typename Visit>
   void visit_layers(Visit&& visit) {
     for (auto& e : ids_) visit(e);
+    if constexpr (Embed > 0) {
+      visit(embed_.n);
+      visit(embed_.e);
+    }
     for (Layer& l : layers_) {
       visit(l.n1);
       visit(l.n2);
@@ -121,6 +145,12 @@ class UniStack {
   }
 
   std::array<Embedding<T, Layout::kIds, Layout::kIdDim>, lowres_id_tables<Layout>()> ids_;
+  struct FactsOnce {
+    LayerNorm<T, Layout::kStateOffset> n;
+    Linear<T, Layout::kStateOffset, (Embed > 0 ? Embed : 1)> e;
+  };
+  struct Nothing {};
+  std::conditional_t<(Embed > 0), FactsOnce, Nothing> embed_;
   std::vector<Layer> layers_;
 };
 
