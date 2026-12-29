@@ -193,6 +193,9 @@ class UniStackRun {
   static void build(Chain* c, Stack& stack, const UniShape& shape, int batch) {
     Graph& g = *c->g;
     const int n = shape.rows();
+    if constexpr (requires { Graph::kMaxRows; }) {
+      if (batch * n > Graph::kMaxRows) throw std::length_error("UniStackRun: more rows than the device is right for");
+    }
     c->batch = batch;
     c->shape = shape;
     c->params.declare(g, stack);

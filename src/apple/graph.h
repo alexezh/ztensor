@@ -74,6 +74,12 @@ using Shape = std::vector<int>;
 
 class Graph {
  public:
+  // The most rows a block may have. Past it MPSGraph's compiled graph can be
+  // wrong without a word: a linear's output, masked, added and concatenated
+  // into wider rows, comes out wrong at 33 x 1024 rows and right at 32 x
+  // 1024, each op read back alone right at both (macOS 27.3).
+  static constexpr int kMaxRows = 32768;
+
   // The backend-neutral API (graph/nn.h, graph/params.h, graph/lowrescross.h)
   // names these through Graph.
   using Node = zf::apple::Node;
