@@ -144,7 +144,7 @@ class UniStackRun {
     int batch = 0;
     UniShape shape;
     typename Builder::Rows block;
-    Node wmask, keys, blocked;
+    Node wmask, keys, blocked, links;
     Node rows;  // the memory's, [batch * memory, kS]
     std::vector<Node> hidden;
   };
@@ -205,7 +205,8 @@ class UniStackRun {
     c->keys = c->in.add(g, {batch, 1, 1, n});
     c->blocked = c->in.add(g, {1, 1, n, n});
     const Node bias = g.add(c->keys, c->blocked);
-    const Node x = g.reshape(net.stack(c->block, c->wmask, bias, batch, n), {batch, n, kS});
+    if constexpr (Stack::kStrengths > 0) c->links = c->in.add(g, {batch, static_cast<int>(Stack::kStrengths), n * n});
+    const Node x = g.reshape(net.stack(c->block, c->wmask, bias, c->links, batch, n), {batch, n, kS});
     c->rows = g.reshape(g.slice(x, 1, 0, shape.memory), {batch * shape.memory, kS});
     const Node h = g.slice(x, 2, static_cast<int>(Layout::kStateOffset), kH);
     for (std::size_t j = 0; j < shape.readouts.size(); ++j) {
@@ -304,6 +305,21 @@ class UniStackRun {
       put(b, 0, s.memory, *p.memory);
       if (p.query != nullptr) put(b, s.memory, s.query, *p.query);
       for (std::size_t j = 0; j < p.readouts.size(); ++j) put(b, s.readout_at(j), s.readouts[j], *p.readouts[j]);
+      if constexpr (Stack::kStrengths > 0) {
+        std::vector<const Input*> rows;
+        std::vector<std::size_t> at;  // each row's, in the graph's block
+        const auto take = [&](int from, const std::vector<Input>& block) {
+          for (std::size_t i = 0; i < block.size(); ++i) {
+            rows.push_back(&block[i]);
+            at.push_back(static_cast<std::size_t>(from) + i);
+          }
+        };
+        take(0, *p.memory);
+        if (p.query != nullptr) take(s.memory, *p.query);
+        for (std::size_t j = 0; j < p.readouts.size(); ++j) take(s.readout_at(j), *p.readouts[j]);
+        float* l = c.in[c.links].data() + b * Stack::kStrengths * n * n;
+        uni_link_pairs<Layout>(rows, [&](std::size_t k, std::size_t i, std::size_t j) { l[(k * n + at[i]) * n + at[j]] = 1.0f; });
+      }
     }
   }
 

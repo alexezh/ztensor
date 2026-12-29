@@ -80,9 +80,23 @@ std::vector<Row> rows(std::mt19937& rng, std::size_t n) {
 // Reading the fixed part at every level, and once.
 using Every = zf::UniStack<float, SplitLayout, 2, 6, 8>;
 using Once = zf::UniStack<float, SplitLayout, 2, 6, 8, 5>;
+// Links: a row to every earlier one of its id (0), to the one before it (1).
+struct LinkedLayout : SplitLayout {
+  static constexpr std::size_t kLinks = 2;
+  template <typename Rows, typename Add>
+  static void links(const Rows& rows, Add&& add) {
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      for (std::size_t j = 0; j < i; ++j) {
+        if (rows[i]->id == rows[j]->id) add(0, i, j);
+      }
+      if (i > 0 && i < 3) add(1, i, i - 1);
+    }
+  }
+};
+using Linked = zf::UniStack<float, LinkedLayout, 2, 6, 8, 5>;
 template <typename Stack>
 class UniStack : public testing::Test {};
-using Stacks = testing::Types<Every, Once>;
+using Stacks = testing::Types<Every, Once, Linked>;
 TYPED_TEST_SUITE(UniStack, Stacks);
 template <typename Stack>
 using CpuOf = zf::graph::UniStackRun<zf::cpu::Graph, Stack>;
@@ -142,6 +156,27 @@ TYPED_TEST(UniStack, AJobAloneIsTheJobBesideAnother) {
     for (std::size_t i = 0; i < s.a[p].size(); ++i) near(both.readout(0, p, i), a.readout(0, p, i), kH, "a");
     for (std::size_t i = 0; i < s.b[p].size(); ++i) near(both.readout(1, p, i), b.readout(0, p, i), kH, "b");
   }
+}
+
+// A linked row is read as much as its strength says: raised high, a row's
+// change is that of the one it is linked to.
+TEST(UniStackLinks, AStrengthMovesWhatIsRead) {
+  using Rig = RigOf<Linked>;
+  Rig s;
+  zf::UniStackCpu<Linked> cpu;
+  const auto readouts = [&] {
+    cpu.forward_batch(s.stack, s.passes(true, true));
+    const float* r = cpu.readout(0, 0, 0);
+    return std::vector<float>(r, r + kH);
+  };
+  const std::vector<float> was = readouts();
+  s.stack.visit_layers([](auto& l) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(l)>, Linked::Links>) l.weight().fill(0.0f);
+  });
+  const std::vector<float> none = readouts();
+  float moved = 0.0f;
+  for (std::size_t k = 0; k < kH; ++k) moved = std::max(moved, std::fabs(was[k] - none[k]));
+  EXPECT_GT(moved, 1e-4f);
 }
 
 // The CPU's own forward is the graph's.

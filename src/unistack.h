@@ -24,6 +24,14 @@
 // and the levels work on [e | state]; without, every level's projections
 // read the fixed part whole.
 //
+// With links (a Layout's, uni_links below), a score between two rows the
+// caller says are related is raised (or lowered) by a learned number,
+//
+//   A' = A + sum_t b_t L_t
+//
+// L_t(i, j) = 1 where row i refers to row j by relation t, and L_t^T the way
+// back; b by head and level, each way its own.
+//
 // This is the model: its weights. It runs as a backend graph
 // (graph/unistack_run.h), the same code on every device; a decision or a few
 // on the CPU, forward only, by cpu/unistack_cpu.h.
@@ -66,6 +74,26 @@ struct UniShape {
   }
 };
 
+// A Layout's relations between rows: `kLinks` of them, and
+//   links(rows, add)   rows: a pass's, const Input*, block after block;
+//                      add(t, i, j): row i refers to row j by relation t
+// None without.
+template <typename Layout>
+constexpr std::size_t uni_links() {
+  if constexpr (requires { Layout::kLinks; }) return Layout::kLinks;
+  else return 0;
+}
+
+// Every pair of a pass's rows that is linked: add(c, i, j), row i's score of
+// row j raised by strength c: 2 t for relation t, 2 t + 1 for its way back.
+template <typename Layout, typename Rows, typename Add>
+void uni_link_pairs(const Rows& rows, Add&& add) {
+  Layout::links(rows, [&](std::size_t t, std::size_t i, std::size_t j) {
+    add(2 * t, i, j);
+    add(2 * t + 1, j, i);
+  });
+}
+
 // The rows the levels read: [e | state], every slot there.
 template <typename Layout, std::size_t Embed>
 struct UniEmbedded {
@@ -85,6 +113,12 @@ class UniStack {
   using RowLayout = std::conditional_t<(Embed > 0), UniEmbedded<Layout, Embed>, Layout>;
   static constexpr std::size_t kRow = RowLayout::kWidth;  // what a level reads
   using Proj = LowResProj<T, RowLayout, HD, Heads>;
+  // The links' strengths, both ways of each relation.
+  static constexpr std::size_t kStrengths = 2 * uni_links<Layout>();
+  // What they start at: a linked row counts e times.
+  static constexpr double kLinkInit = 1.0;
+  struct NoLinks {};
+  using Links = std::conditional_t<(kStrengths > 0), Embedding<T, Heads, (kStrengths > 0 ? kStrengths : 1)>, NoLinks>;
 
   struct Layer {
     LayerNorm<T, kRow> n1, n2;
@@ -92,6 +126,7 @@ class UniStack {
     Linear<T, HD, kState> o;
     Linear<T, kRow, Ffn> f1;
     Linear<T, Ffn, kState> f2;
+    Links links;  // [head, strength]
   };
 
   explicit UniStack(std::size_t levels) : layers_(levels) {}
@@ -112,6 +147,7 @@ class UniStack {
       // Start each level near the identity: small writes into the state.
       scale(l.o.weight(), T{0.1});
       scale(l.f2.weight(), T{0.1});
+      if constexpr (kStrengths > 0) l.links.weight().fill(static_cast<T>(kLinkInit));
     }
   }
 
@@ -130,6 +166,7 @@ class UniStack {
       visit(l.o);
       visit(l.f1);
       visit(l.f2);
+      if constexpr (kStrengths > 0) visit(l.links);
     }
   }
   // The weights, to read (cpu/unistack_cpu.h).

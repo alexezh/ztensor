@@ -6,6 +6,8 @@
 // they are slices of a wider product, such as Q, K and V from one GEMM);
 // their gradients sit the same way. The context rows are HD.
 //
+// pair_bias (attend alone): Heads x nq x nk, added to the scores.
+//
 // Two optional extras, both per key (nk):
 //   key_bias  added to every score after the scale (FocusCross: log of a
 //             key's relevance); attend_back sums the scores' gradient into
@@ -30,7 +32,8 @@ struct LowResAttention {
 
   // Overwrites ctx's nq rows.
   static void attend(const T* q, const T* k, const T* v, std::size_t nq, std::size_t nk, T* p, T* ctx,
-                     const T* key_bias = nullptr, std::size_t ldq = HD, std::size_t ldkv = HD) {
+                     const T* key_bias = nullptr, std::size_t ldq = HD, std::size_t ldkv = HD,
+                     const T* pair_bias = nullptr) {
     const T scale = static_cast<T>(1.0 / std::sqrt(static_cast<double>(HeadDim)));
     if constexpr (HeadDim % 4 != 0) std::fill(ctx, ctx + nq * HD, T{});
     for (std::size_t h = 0; h < Heads; ++h) {
@@ -46,6 +49,10 @@ struct LowResAttention {
         }
         if (key_bias != nullptr) {
           for (std::size_t j = 0; j < nk; ++j) pi[j] += key_bias[j];
+        }
+        if (pair_bias != nullptr) {
+          const T* bi = pair_bias + (h * nq + i) * nk;
+          for (std::size_t j = 0; j < nk; ++j) pi[j] += bi[j];
         }
         T top = std::numeric_limits<T>::lowest();
         for (std::size_t j = 0; j < nk; ++j) top = std::max(top, pi[j]);

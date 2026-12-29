@@ -53,6 +53,7 @@ class UniStackCpu {
       for (const auto* r : p.readouts) put(*r);
     }
     if (n == 0) return;
+    if constexpr (Stack::kStrengths > 0) find_links(passes);
     // What the levels read: the rows, or their facts read once.
     std::vector<float>* x = &rows_;
     if constexpr (kEmbed > 0) {
@@ -79,7 +80,7 @@ class UniStackCpu {
       l.q.forward_into(xn_.data(), q_.data(), n);
       l.k.forward_into(xn_.data(), k_.data(), n);
       l.v.forward_into(xn_.data(), v_.data(), n);
-      for (const Spans& s : at_) attend(s);
+      for (std::size_t b = 0; b < at_.size(); ++b) attend(at_[b], b, l);
       l.o.forward_into(ctx_.data(), u_.data(), n);
       write(x, n);
       norm(l.n2, *x, n);
@@ -135,26 +136,72 @@ class UniStackCpu {
       for (std::size_t k = 0; k < kState; ++k) h[k] += write_[i * kState + k] * u_[i * kState + k];
     }
   }
-  void attend(const Spans& s) {
+  struct Link {
+    std::size_t strength, i, j;  // rows by their place in the pass
+  };
+  void find_links(const std::vector<Pass>& passes) {
+    links_.assign(passes.size(), {});
+    for (std::size_t b = 0; b < passes.size(); ++b) {
+      std::vector<const Input*> rows;
+      const auto take = [&](const std::vector<Input>& block) {
+        for (const Input& t : block) rows.push_back(&t);
+      };
+      take(*passes[b].memory);
+      if (passes[b].query != nullptr) take(*passes[b].query);
+      for (const auto* r : passes[b].readouts) take(*r);
+      if constexpr (Stack::kStrengths > 0) {
+        uni_link_pairs<Layout>(rows, [&](std::size_t k, std::size_t i, std::size_t j) { links_[b].push_back({k, i, j}); });
+      }
+    }
+  }
+  // Pass b's links onto the scores of nq rows from `at` on: their keys the
+  // shared rows, then `own` rows from `at` (a job's; 0: none).
+  template <typename Level>
+  const float* raised(const Level& level, std::size_t b, std::size_t at, std::size_t nq, std::size_t shared, std::size_t own) {
+    if constexpr (Stack::kStrengths == 0) return nullptr;
+    else {
+      const std::size_t nk = shared + own;
+      bias_.assign(Stack::kHeads * nq * nk, 0.0f);
+      // Each strength counts once a pair, however often it is said.
+      std::vector<Link> said;
+      for (const Link& l : links_[b]) {
+        if (l.i < at || l.i >= at + nq) continue;
+        if (l.j >= shared && (own == 0 || l.j < at || l.j >= at + own)) continue;
+        if (std::any_of(said.begin(), said.end(), [&](const Link& s) { return s.strength == l.strength && s.i == l.i && s.j == l.j; })) continue;
+        said.push_back(l);
+        const std::size_t key = l.j < shared ? l.j : shared + l.j - at;
+        for (std::size_t h = 0; h < Stack::kHeads; ++h) {
+          bias_[(h * nq + l.i - at) * nk + key] += level.links.weight()(h, l.strength);
+        }
+      }
+      return bias_.data();
+    }
+  }
+  template <typename Level>
+  void attend(const Spans& s, std::size_t b, const Level& level) {
     using Att = LowResAttention<float, Stack::kHeads, HD / Stack::kHeads, 1>;  // (forward: any number of keys)
-    const auto run = [&](std::size_t from, std::size_t nq, const float* k, const float* v, std::size_t nk) {
+    const auto run = [&](std::size_t from, std::size_t nq, const float* k, const float* v, std::size_t own) {
+      const std::size_t nk = s.shared + own;
       if (nq == 0 || nk == 0) return;
       p_.resize(Stack::kHeads * nq * nk);
-      Att::attend(q_.data() + from * HD, k, v, nq, nk, p_.data(), ctx_.data() + from * HD);
+      Att::attend(q_.data() + from * HD, k, v, nq, nk, p_.data(), ctx_.data() + from * HD, nullptr, HD, HD,
+                  raised(level, b, from - s.from, nq, s.shared, own));
     };
     const float *k = k_.data() + s.from * HD, *v = v_.data() + s.from * HD;
-    run(s.from, s.shared, k, v, s.shared);
+    run(s.from, s.shared, k, v, 0);
     for (const Block& j : s.jobs) {
       // Its keys: the shared rows, then its own.
       kj_.assign(k, k + s.shared * HD);
       kj_.insert(kj_.end(), k_.data() + j.from * HD, k_.data() + (j.from + j.n) * HD);
       vj_.assign(v, v + s.shared * HD);
       vj_.insert(vj_.end(), v_.data() + j.from * HD, v_.data() + (j.from + j.n) * HD);
-      run(j.from, j.n, kj_.data(), vj_.data(), s.shared + j.n);
+      run(j.from, j.n, kj_.data(), vj_.data(), j.n);
     }
   }
 
   std::vector<Spans> at_;
+  std::vector<std::vector<Link>> links_;
+  std::vector<float> bias_;
   std::vector<float> rows_, mask_, write_, x_, xn_, q_, k_, v_, ctx_, u_, f_, p_, kj_, vj_;
 };
 
