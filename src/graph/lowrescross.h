@@ -142,13 +142,12 @@ class LowResCrossGraph {
   // `last`: no parameters follow (a model that extends LowResCross's
   // weights takes its own after).
   LowResCrossGraph(Graph& g, GraphParams<Graph>& params, std::size_t levels, bool last = true) : g_(g) {
-    for (int s = 0; s < kSlots; ++s) ids_.push_back(params.next());
+    for (std::size_t t = 0; t < lowres_id_tables<Layout>(); ++t) ids_.push_back(params.next());
     for (std::size_t l = 0; l < levels; ++l) {
       Layer w;
       for (Norm* n : {&w.n1, &w.n2, &w.nm, &w.n3}) *n = Norm{params.next(), params.next()};
-      for (Lin* p : {&w.qs, &w.ks, &w.vs, &w.qc, &w.kc, &w.vc, &w.os, &w.oc, &w.f1, &w.f2}) {
-        *p = Lin{params.next(), params.next()};
-      }
+      for (Proj* p : {&w.qs, &w.ks, &w.vs, &w.qc, &w.kc, &w.vc}) *p = take_proj(params);
+      for (Lin* p : {&w.os, &w.oc, &w.f1, &w.f2}) *p = Lin{params.next(), params.next()};
       layers_.push_back(w);
     }
     if (last && !params.all_taken()) throw std::logic_error("LowResCrossGraph: parameters left over");
@@ -167,7 +166,8 @@ class LowResCrossGraph {
     const Node hot = g_.one_hot(r.ids, tables);  // [n, kSlots, kIds]
     r.rows = r.x;
     for (int s = 0; s < kSlots; ++s) {
-      const Node e = g_.matmul(g_.reshape(g_.slice(hot, 1, s, 1), {n, tables}), ids_[s]);
+      const Node e = g_.matmul(g_.reshape(g_.slice(hot, 1, s, 1), {n, tables}),
+                             ids_[lowres_id_table<Layout>(static_cast<std::size_t>(s))]);
       const int at = static_cast<int>(Layout::kIdAt[s]);
       r.rows = g_.add(r.rows, g_.pad(e, 1, at, kS - at - dim));
     }
@@ -286,27 +286,60 @@ class LowResCrossGraph {
   struct Lin {
     Node w, b;
   };
+  // A Q, K or V projection: a Linear, or a split Layout's two (`a` the fixed
+  // part's, `b` the state's: splitlinear.h).
+  struct Proj {
+    Lin a, b;
+  };
+  static constexpr bool kSplit = lowres_split_state<Layout>();
   struct Layer {
     Norm n1, n2, nm, n3;
-    Lin qs, ks, vs, qc, kc, vc, os, oc, f1, f2;
+    Proj qs, ks, vs, qc, kc, vc;
+    Lin os, oc, f1, f2;
   };
+  static Proj take_proj(GraphParams<Graph>& params) {
+    Proj p;
+    p.a = Lin{params.next(), params.next()};
+    if constexpr (kSplit) p.b = Lin{params.next(), params.next()};
+    return p;
+  }
 
   Node apply(const Lin& p, Node in) { return linear(g_, in, p.w, p.b); }
   // Projections of the same rows in one matmul: their weights stacked
   // (weight-sized), the rows read once, each output sliced back out.
-  std::vector<Node> apply_fused(const std::vector<const Lin*>& ps, Node in) {
-    std::vector<Node> ws, bs;
-    for (const Lin* p : ps) {
-      ws.push_back(p->w);
-      bs.push_back(p->b);
-    }
-    const Node all = linear(g_, in, g_.concat(ws, 0), g_.concat(bs, 0));
+  // A split Layout's: the fixed part's and the state's, each stacked so, and
+  // dealt over the heads.
+  std::vector<Node> apply_fused(const std::vector<const Proj*>& ps, Node in) {
+    const auto stacked = [&](Lin Proj::*part, Node rows) {
+      if (ps.size() == 1) return apply(ps[0]->*part, rows);
+      std::vector<Node> ws, bs;
+      for (const Proj* p : ps) {
+        ws.push_back((p->*part).w);
+        bs.push_back((p->*part).b);
+      }
+      return linear(g_, rows, g_.concat(ws, 0), g_.concat(bs, 0));
+    };
     std::vector<Node> out;
-    for (std::size_t i = 0; i < ps.size(); ++i) {
-      out.push_back(g_.slice(all, 1, static_cast<int>(i * HD), static_cast<int>(HD)));
+    if constexpr (!kSplit) {
+      const Node all = stacked(&Proj::a, in);
+      for (std::size_t i = 0; i < ps.size(); ++i) {
+        out.push_back(ps.size() == 1 ? all : g_.slice(all, 1, static_cast<int>(i) * kHD, kHD));
+      }
+    } else {
+      constexpr int kFixed = static_cast<int>(kHiddenOffset), kLow = kHD - kH, heads = static_cast<int>(Heads);
+      const int n = g_.shape(in)[0];
+      const Node low = stacked(&Proj::a, g_.slice(in, 1, 0, kFixed));
+      const Node state = stacked(&Proj::b, g_.slice(in, 1, kFixed, kH));
+      for (std::size_t i = 0; i < ps.size(); ++i) {
+        const int at = static_cast<int>(i);
+        const Node l = g_.reshape(g_.slice(low, 1, at * kLow, kLow), {n, heads, kLow / heads});
+        const Node s = g_.reshape(g_.slice(state, 1, at * kH, kH), {n, heads, kH / heads});
+        out.push_back(g_.reshape(g_.concat({l, s}, 2), {n, kHD}));
+      }
     }
     return out;
   }
+  Node apply(const Proj& p, Node in) { return apply_fused({&p}, in)[0]; }
 
   Graph& g_;
   std::vector<Node> ids_;

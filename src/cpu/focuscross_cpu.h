@@ -35,7 +35,7 @@ class FocusCrossCpu {
   using Input = typename Layout::Input;
   using StateGrad = typename Layout::StateGrad;
   using Pass = LowResPass<Input>;
-  using Weights = FocusCrossWeights<T, Layout, HD, Ffn>;
+  using Weights = FocusCrossWeights<T, Layout, HD, Ffn, Heads>;
   using WLayer = typename Weights::Layer;
   using WFocus = typename Weights::Focus;
 

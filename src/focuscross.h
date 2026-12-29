@@ -89,7 +89,7 @@ class FocusCross {
   using StateGrad = typename Layout::StateGrad;
   using Pass = LowResPass<Input>;
   using Device = LowResDevice;
-  using Weights = FocusCrossWeights<T, Layout, HD, Ffn>;
+  using Weights = FocusCrossWeights<T, Layout, HD, Ffn, Heads>;
   using Hidden = Tensor<T, Q, kHidden>;
   using Readout = Tensor<T, kHidden>;
 
@@ -266,7 +266,7 @@ class FocusCross {
   template <typename Visit>
   void visit_lowres_layers(Visit&& visit) {
     ++w_.version;
-    w_.LowResCrossWeights<T, Layout, HD, Ffn>::visit_layers(visit);
+    w_.LowResCrossWeights<T, Layout, HD, Ffn, Heads>::visit_layers(visit);
   }
   void zero_grad() {
     w_.visit_layers([](auto& l) { l.zero_grad(); });

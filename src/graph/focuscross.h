@@ -30,6 +30,7 @@ class FocusCrossGraph : public LowResCrossGraph<Graph, T, Layout, Heads, HD> {
   using Base = LowResCrossGraph<Graph, T, Layout, Heads, HD>;
   using typename Base::Lin;
   using typename Base::Norm;
+  using typename Base::Proj;
   using Base::g_;
 
  public:
@@ -51,13 +52,14 @@ class FocusCrossGraph : public LowResCrossGraph<Graph, T, Layout, Heads, HD> {
     for (std::size_t l = 0; l < levels; ++l) {
       Focus f;
       f.nw = Norm{params.next(), params.next()};
-      for (Lin* p : {&f.qw, &f.kw, &f.vw, &f.ow}) *p = Lin{params.next(), params.next()};
+      for (Proj* p : {&f.qw, &f.kw, &f.vw}) *p = Base::take_proj(params);
+      f.ow = Lin{params.next(), params.next()};
       focus_.push_back(f);
     }
     scorer_.nq = Norm{params.next(), params.next()};
     scorer_.nm = Norm{params.next(), params.next()};
-    scorer_.fq = Lin{params.next(), params.next()};
-    scorer_.fk = Lin{params.next(), params.next()};
+    scorer_.fq = Base::take_proj(params);
+    scorer_.fk = Base::take_proj(params);
     if (!params.all_taken()) throw std::logic_error("FocusCrossGraph: parameters left over");
   }
 
@@ -139,11 +141,12 @@ class FocusCrossGraph : public LowResCrossGraph<Graph, T, Layout, Heads, HD> {
  private:
   struct Focus {
     Norm nw;
-    Lin qw, kw, vw, ow;
+    Proj qw, kw, vw;
+    Lin ow;
   };
   struct Scorer {
     Norm nq, nm;
-    Lin fq, fk;
+    Proj fq, fk;
   };
 
   // x (rows of kStream) += mask · u (rows of kHidden), into the state.

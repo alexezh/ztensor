@@ -63,7 +63,7 @@ class LowResCrossGraphImpl {
   using Input = typename Layout::Input;
   using StateGrad = typename Layout::StateGrad;
   using Pass = LowResPass<Input>;
-  using Weights = LowResCrossWeights<T, Layout, HD, Ffn>;
+  using Weights = LowResCrossWeights<T, Layout, HD, Ffn, Heads>;
   using Builder = LowResCrossGraph<Graph, T, Layout, Heads, HD>;
   using Node = typename Graph::Node;
   using Buffer = typename Graph::Buffer;

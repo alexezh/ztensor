@@ -27,9 +27,9 @@ inline constexpr double kFocusLambda = 0.5;
 // attention, the cross attention into the workspace and the feed-forward),
 // per level the workspace's self attention, and the focus scorer (one for
 // the stack: the input rows' projections a row's focus is scored with).
-template <typename T, typename Layout, std::size_t HD, std::size_t Ffn>
-struct FocusCrossWeights : LowResCrossWeights<T, Layout, HD, Ffn> {
-  using Base = LowResCrossWeights<T, Layout, HD, Ffn>;
+template <typename T, typename Layout, std::size_t HD, std::size_t Ffn, std::size_t Heads>
+struct FocusCrossWeights : LowResCrossWeights<T, Layout, HD, Ffn, Heads> {
+  using Base = LowResCrossWeights<T, Layout, HD, Ffn, Heads>;
   using Proj = typename Base::Proj;
   struct Focus {
     LayerNorm<T, Layout::kWidth> nw;
@@ -64,13 +64,13 @@ struct FocusCrossWeights : LowResCrossWeights<T, Layout, HD, Ffn> {
     Base::visit_layers(visit);
     for (Focus& f : focus) {
       visit(f.nw);
-      for (auto* p : {&f.qw, &f.kw, &f.vw}) visit(*p);
+      for (auto* p : {&f.qw, &f.kw, &f.vw}) visit_proj(*p, visit);
       visit(f.ow);
     }
     visit(scorer.nq);
     visit(scorer.nm);
-    visit(scorer.fq);
-    visit(scorer.fk);
+    visit_proj(scorer.fq, visit);
+    visit_proj(scorer.fk, visit);
   }
 
   std::vector<Focus> focus;

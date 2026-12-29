@@ -102,7 +102,7 @@ class LowResCross {
   using StateGrad = typename Layout::StateGrad;
   using Pass = LowResPass<Input>;
   using Device = LowResDevice;
-  using Weights = LowResCrossWeights<T, Layout, HD, Ffn>;
+  using Weights = LowResCrossWeights<T, Layout, HD, Ffn, Heads>;
   using Stream = Tensor<T, kStream>;
   using Hidden = Tensor<T, Q, kHidden>;
   using Readout = Tensor<T, kHidden>;

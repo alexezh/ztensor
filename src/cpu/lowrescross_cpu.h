@@ -31,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "layers.h"
@@ -53,7 +54,7 @@ class LowResCrossCpu {
   using Input = typename Layout::Input;
   using StateGrad = typename Layout::StateGrad;
   using Pass = LowResPass<Input>;
-  using Weights = LowResCrossWeights<T, Layout, HD, Ffn>;
+  using Weights = LowResCrossWeights<T, Layout, HD, Ffn, Heads>;
   using WLayer = typename Weights::Layer;
 
   void set_pool(ThreadPool* pool) { pool_ = pool; }
@@ -216,33 +217,49 @@ class LowResCrossCpu {
   // A layer's projections of the same rows stacked into one Linear: the
   // facade's weights copied in, [out, in] rows one after another.
   struct Fused {
-    Linear<T, kStream, 3 * HD> qkv;  // qs, ks, vs
-    Linear<T, kStream, 2 * HD> kv;   // kc, vc (the memory side)
+    LowResProj<T, Layout, HD, Heads, 3> qkv;  // qs, ks, vs
+    LowResProj<T, Layout, HD, Heads, 2> kv;   // kc, vc (the memory side)
   };
   using Proj = typename Weights::Proj;
 
   template <typename F>
   static void stack(F& f, std::initializer_list<const Proj*> ps) {
-    std::size_t o = 0;
+    std::size_t i = 0;
     for (const Proj* p : ps) {
-      std::copy(p->weight().data(), p->weight().data() + HD * kStream, f.weight().data() + o * kStream);
-      std::copy(p->bias().data(), p->bias().data() + HD, f.bias().data() + o);
-      o += HD;
+      each_part(f, *p, [&](auto& to, const auto& from) {
+        using L = std::remove_cvref_t<decltype(from)>;
+        const std::size_t o = i * L::out_dim;
+        std::copy(from.weight().data(), from.weight().data() + L::out_dim * L::in_dim, to.weight().data() + o * L::in_dim);
+        std::copy(from.bias().data(), from.bias().data() + L::out_dim, to.bias().data() + o);
+      });
+      ++i;
+    }
+  }
+  // f(the stack's Linear, the projection's): each of a split one's two.
+  template <typename S, typename P, typename F>
+  static void each_part(S& s, P& p, F&& f) {
+    if constexpr (lowres_split_state<Layout>()) {
+      f(s.a, p.a);
+      f(s.b, p.b);
+    } else {
+      f(s, p);
     }
   }
   // f's gradients added into the facade's Linears, and f's cleared.
   template <typename F>
   static void unstack_grads(F& f, std::initializer_list<Proj*> ps) {
-    std::size_t o = 0;
+    std::size_t n = 0;
     for (Proj* p : ps) {
-      const auto* dw = f.weight_grad().data() + o * kStream;
-      auto* to = p->weight_grad().data();
-      for (std::size_t i = 0; i < HD * kStream; ++i) to[i] += dw[i];
-      const auto* db = f.bias_grad().data() + o;
-      for (std::size_t i = 0; i < HD; ++i) p->bias_grad().data()[i] += db[i];
-      o += HD;
+      each_part(f, *p, [&](auto& from, auto& to) {
+        using L = std::remove_cvref_t<decltype(to)>;
+        const auto* dw = from.weight_grad().data() + n * L::out_dim * L::in_dim;
+        for (std::size_t i = 0; i < L::out_dim * L::in_dim; ++i) to.weight_grad().data()[i] += dw[i];
+        const auto* db = from.bias_grad().data() + n * L::out_dim;
+        for (std::size_t i = 0; i < L::out_dim; ++i) to.bias_grad().data()[i] += db[i];
+      });
+      ++n;
     }
-    f.zero_grad();
+    visit_proj(f, [](auto& l) { l.zero_grad(); });
   }
   // The stacked weights of every layer, from the weights of this version.
   void sync_fused(const Weights& w) {

@@ -52,7 +52,7 @@ class FocusCrossGraphImpl {
   using Input = typename Layout::Input;
   using StateGrad = typename Layout::StateGrad;
   using Pass = LowResPass<Input>;
-  using Weights = FocusCrossWeights<T, Layout, HD, Ffn>;
+  using Weights = FocusCrossWeights<T, Layout, HD, Ffn, Heads>;
   using Builder = FocusCrossGraph<Graph, T, Layout, Heads, HD>;
   using Node = typename Graph::Node;
   using Buffer = typename Graph::Buffer;
