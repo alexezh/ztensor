@@ -121,6 +121,7 @@ if(ZTENSOR_BUILD_TESTS)
     tests/lowrescross_test.cpp
     tests/focuscross_test.cpp
     tests/split_state_test.cpp
+    tests/unistack_test.cpp
     tests/cpu_graph_test.cpp
     tests/rl_trainer_test.cpp
   )
